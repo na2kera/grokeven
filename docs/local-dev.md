@@ -57,9 +57,9 @@ node scripts/send-to-routine.mjs "今日の東京の天気は？" test-001
 ## Even Hub への導入（実機）
 
 1. `npm run glasses -- pack` → `apps/glasses/grokeven.ehpk` ができる（git 管理外）
-2. Even アプリの開発者メニュー（Private Testing）から `.ehpk` を読み込む。または開発中は `npm run glasses -- dev` を起動し、`npx evenhub qr` で表示される QR をスマホの Even アプリで読み取ってサイドロードする
+2. https://hub.evenrealities.com/login にログインし、「Upload package +」で `.ehpk` を上げてプロジェクトを作る（App name 20 文字以内、tagline 50 文字以内、アイコンは任意）。スマホの Even Realities アプリを再起動し、Even Hub タブの「Me → Apps → Private builds」から Install する（Private build はグラス側メニューには出ないのでスマホから起動する）。または開発中は `npm run glasses -- dev` を起動し、`npx evenhub qr` で表示される QR をスマホの Even アプリで読み取ってサイドロードする
 3. スマホ側画面で中継 URL（既定値のまま）と端末トークン（`apps/relay/.dev.vars.production` の `DEVICE_TOKEN`）を保存し、「接続テスト」で `origin=...` を確認する
-   - ここで出た Origin を `apps/relay/wrangler.jsonc` の `ALLOWED_ORIGINS`（現在 `*`）に絞り込む
+   - 実機の Origin は `http://127.0.0.1:<ポート>`（2026-12-11 に iPhone で確認。ポートは Even アプリ側の採番で固定の保証なし）。認証がベアラートークンのみで CORS を絞っても防御がほぼ増えず、ポート固定の絞り込みは実機を壊すリスクだけが残るため、本番の `ALLOWED_ORIGINS` は `*` のまま維持する（Codex 確認済み）
 4. グラス側: タップで固定文を送信 → 待機 → 回答。スワイプでページ、タップで新しい質問、2 回タップで終了・中断
 
 注意: `app.json` の `name`（現在 "Bot Relay"）は未決定。Even Hub の審査規則で "Even" を含めてはならない（docs/phase0-research.md 参照）。
