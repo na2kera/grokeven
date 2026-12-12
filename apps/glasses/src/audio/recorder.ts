@@ -18,7 +18,11 @@ import { computeStats, concat, toBytes, MAX_RECORDING_BYTES, type CaptureStats }
 /** Hard stop even when no frame arrives, so a stalled stream cannot keep the mic open. */
 export const MAX_WALL_MS = 31000
 const CLOSE_ATTEMPTS = 3
-const CLOSE_RETRY_DELAY_MS = 200
+/** After an unconfirmed close, wait this long, then require this much silence. */
+const CLOSE_SETTLE_MS = 500
+const QUIET_MS = 300
+
+export type CloseConfirmation = 'host' | 'silence'
 
 export type LimitReason = 'cap' | 'deadline'
 
@@ -27,8 +31,8 @@ export interface Recording {
   stats: CaptureStats
   /** what ended the recording automatically, if anything */
   limit: LimitReason | null
-  /** false when the host did not confirm that the mic is closed */
-  micClosed: boolean
+  /** how the mic close was confirmed; null when audio kept arriving after every close attempt */
+  micClosedBy: CloseConfirmation | null
 }
 
 interface Session {
@@ -48,6 +52,8 @@ let starting = false
 let micMaybeOpen = false
 let disposed = false
 let queue: Promise<unknown> = Promise.resolve()
+/** Arrival time of the latest audio frame, whether or not a session wanted it. */
+let lastFrameAt = 0
 
 export function initRecorder(b: EvenAppBridge): void {
   bridge = b
@@ -73,20 +79,33 @@ function serial<T>(op: () => Promise<T>): Promise<T> {
   return run
 }
 
-/** Asks the host to close the mic until it confirms. Returns false when every attempt failed. */
-async function closeMic(): Promise<boolean> {
+/**
+ * Asks the host to close the mic and returns how the close was confirmed, or null when it was not.
+ *
+ * The return value alone cannot be trusted: the simulator answers false to every close even though the stream
+ * stops (seen 2026-12-12), and the real host is unverified. So a close also counts as confirmed when no audio
+ * frame has arrived for QUIET_MS after the request. Only "host said no AND audio keeps flowing" is a failure.
+ */
+async function closeMic(): Promise<CloseConfirmation | null> {
   for (let attempt = 1; attempt <= CLOSE_ATTEMPTS; attempt++) {
+    let result = false
     try {
-      if (await serial(() => bridge!.audioControl(false, AudioInputSource.Glasses))) {
-        micMaybeOpen = false
-        return true
-      }
+      result = await serial(() => bridge!.audioControl(false, AudioInputSource.Glasses))
+      if (import.meta.env.DEV) console.log(`[mic-spike] audioControl(false) -> ${JSON.stringify(result)}`)
     } catch {
-      // fall through to the retry
+      // unknown outcome: fall through to the silence check
     }
-    if (attempt < CLOSE_ATTEMPTS) await new Promise(resolve => setTimeout(resolve, CLOSE_RETRY_DELAY_MS))
+    if (result) {
+      micMaybeOpen = false
+      return 'host'
+    }
+    await new Promise(resolve => setTimeout(resolve, CLOSE_SETTLE_MS))
+    if (Date.now() - lastFrameAt >= QUIET_MS) {
+      micMaybeOpen = false
+      return 'silence'
+    }
   }
-  return false
+  return null
 }
 
 function signalLimit(s: Session, reason: LimitReason): void {
@@ -142,6 +161,7 @@ export async function startRecording(onLimit: (reason: LimitReason) => void): Pr
 }
 
 export function onAudioFrame(audio: { audioPcm?: unknown }): void {
+  lastFrameAt = Date.now()
   const s = session
   if (!s || s.limit) return
   const bytes = toBytes(audio.audioPcm)
@@ -160,13 +180,13 @@ export async function stopRecording(): Promise<Recording | null> {
   session = null
   clearTimeout(s.deadline)
   const stoppedAt = performance.now()
-  const micClosed = await closeMic()
+  const micClosedBy = await closeMic()
   const pcm = concat(s.chunks)
   return {
     pcm,
     stats: computeStats({ chunkSizes: s.chunkSizes, arrivals: s.arrivals, startedAt: s.startedAt, stoppedAt, pcm }),
     limit: s.limit,
-    micClosed,
+    micClosedBy,
   }
 }
 

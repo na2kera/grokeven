@@ -35,6 +35,11 @@ export interface MicSpike {
 }
 
 const MIC_OPEN_WARNING = '⚠ マイクを閉じたことを確認できませんでした。アプリを開き直してください。'
+const CLOSE_NOTE = {
+  host: 'マイク停止: ホストが成功を返しました',
+  silence: 'マイク停止: ホストの応答は成功以外でしたが、音声が止まったことを確認しました',
+  none: MIC_OPEN_WARNING,
+}
 const LIMIT_NOTE: Record<LimitReason, string> = {
   cap: '30 秒の上限で自動停止しました',
   deadline: '音声が届かないまま時間切れになったため停止しました',
@@ -105,7 +110,7 @@ export function createMicSpike(deps: SpikeDeps): MicSpike {
       }
       const notes = [formatStats(rec.stats)]
       if (rec.limit) notes.push(LIMIT_NOTE[rec.limit])
-      if (!rec.micClosed) notes.push(MIC_OPEN_WARNING)
+      notes.push(CLOSE_NOTE[rec.micClosedBy ?? 'none'])
       const header = notes.join('\n')
       if (rec.pcm.length === 0) {
         show(header)
@@ -143,7 +148,7 @@ export function createMicSpike(deps: SpikeDeps): MicSpike {
     show(`${reason}ため、録音を破棄しました（送信していません）`)
     const gen = generation
     void deps.stopRecording().then(rec => {
-      if (disposed || gen !== generation || !rec || rec.micClosed) return
+      if (disposed || gen !== generation || !rec || rec.micClosedBy) return
       show(`${reason}ため、録音を破棄しました（送信していません）\n${MIC_OPEN_WARNING}`)
     })
   }
