@@ -227,3 +227,11 @@ Even Hub シミュレーター（v0.9.5、automation API）で `apps/glasses` �
 - SDK: 0.0.11 でマイクソース選択、0.0.14 で `direction` / `speakerRole` 追加。最新 0.0.16（使用中）。
 - シミュレーターの音声入力: `--aid <device>` でホストの入力デバイスを選べる。自動化 API に音声の注入アクションはない。
 - 出典: hub.evenrealities.com/docs/build/device-apis, /docs/ship/packaging, /docs/test/simulator, /docs/reference/changelog, /docs/build/background-lifecycle
+
+### 文字起こしサービスの事前確認（2026-12-12、Cloudflare 公式 docs）
+
+- Workers AI `@cf/openai/whisper-large-v3-turbo`: 46.63 neurons / 音声 1 分（約 $0.0005）。無料枠は 1 日 10,000 neurons（Workers Free でも同じ）で、音声にして 1 日あたり約 214 分ぶん。30 秒の質問 1 回は約 23 neurons。
+- 入力は AI binding の `audio`（base64 文字列）。`language`、`vad_filter`、`initial_prompt` を指定できる。データ保持なし（Zero data retention）。raw PCM をそのまま渡せるかは未確認なので、WAV ヘッダーを付けて渡す前提で検証する。
+- Workers のリクエスト本文の上限は 100 MB（Free プラン）。30 秒の PCM（約 960 KB）は 1 回の POST で送れる。
+- 代替: 同じ binding から `openai/gpt-4o-transcribe`（$0.006/分）や `xai/grok-stt`（$0.001667/分）も呼べるが、こちらは第三者モデルで前払いクレジットが必要。
+- Codex への相談（同日）: Codex 側のツールが起動せずリポジトリを読めなかったため、依頼文だけに基づく暫定回答。要旨は「実機マイクの検証を最初に行い、Workers AI を第一候補として実録音で評価、不足なら他社と比較」「WebView から raw PCM を 1 回の POST で送り、WAV 化は Worker 側」「認識結果は返すだけで D1 に保存しない」「録音・認識・確認の 3 状態を追加」。
