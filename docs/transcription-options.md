@@ -100,7 +100,7 @@ iPhone の WebView（Even Realities アプリの中）→ Cloudflare Worker → 
 デメリット
 
 - 日本語の精度の公表値がない。turbo はデコーダーを 4 層に減らしたモデルで、言語によっては劣化が大きいと OpenAI が書いている [S45](https://github.com/openai/whisper/discussions/2363)。
-- 入力の仕様がページに書かれていない。raw PCM の可否、対応コンテナ、サイズ上限は試すまで分からない（未確認）。
+- 入力の仕様がページに書かれていない [S1](https://developers.cloudflare.com/workers-ai/models/whisper-large-v3-turbo/) [S2](https://developers.cloudflare.com/workers-ai/models/whisper-large-v3-turbo/schema-input.json)。raw PCM の可否、対応コンテナ、サイズ上限は試すまで分からない（未確認）。
 - 固有名詞の補正は `initial_prompt` だけである。キーターム専用の項目はない [S1](https://developers.cloudflare.com/workers-ai/models/whisper-large-v3-turbo/)。
 - パラメーターの説明に、無音区間が誤出力（ハルシネーション）の原因になりうるとある [S1](https://developers.cloudflare.com/workers-ai/models/whisper-large-v3-turbo/)。無音や雑音での挙動は確認が要る。
 - base64 にするので、Worker の CPU 時間とメモリを使う。Free プランの 10 ms に収まるかは未確認 [S4](https://developers.cloudflare.com/workers/platform/limits/)。
@@ -280,7 +280,7 @@ iPhone の WebView（Even Realities アプリの中）→ Cloudflare Worker → 
 
 - Groq は 10 秒未満を 10 秒として課金する [S19](https://console.groq.com/docs/speech-to-text)。5 秒の質問が多いと、上の額より増える。
 - AmiVoice は発話区間だけが課金対象である [S35](https://acp.amivoice.com/price/)。上の額は音声の全長で計算したので、実際はこれ以下になる。
-- Deepgram の $200 は、$0.97/月 の利用なら計算上 200 か月を超える。
+- Deepgram の $200 [S22](https://deepgram.com/pricing) は、$0.97/月 の利用なら計算上 200 か月を超える。
 - 4a と 4b はクレジットの最低購入額が未確認である。月額より、最初に入れる額のほうが大きくなる可能性がある。
 - この利用量では、どの案も月 $4 未満である。料金の差より、新規契約の有無、入力形式、精度のほうが選定に効く。
 
@@ -373,6 +373,23 @@ Cloudflare の外に出る場合の順番は、ここでは決めない。raw PC
 | 場所 | 静かな部屋、駅、カフェなど |
 
 実験のあと、5 章の基準と照らして、Whisper のまま進むか nova-3 に進むかを決める。
+
+## 6.5 実測で分かったこと（2026-12-12、案 1 の Workers AI Whisper）
+
+上の表で「未確認」とした項目のうち、実際に動かして確かめたものを書く。合成音声（macOS の `say -v Kyoko`）と、シミュレーター経由の Mac のマイクで試した。グラスのマイクと人の声ではまだ試していない。
+
+| 項目 | 結果 |
+| --- | --- |
+| 入力形式 | 44 バイトの WAV ヘッダーを付けて base64 にした文字列で通った。raw PCM をそのまま渡す形は試していない |
+| 最大サイズ | 30 秒（960,000 バイト）を 1 回の POST で送って成功した |
+| 応答時間（往復） | 2.6 秒の音声で 1.2〜5.7 秒、11 秒で 3.1〜5.5 秒、30 秒で 4.3〜5.3 秒。同じ音声でも数秒の幅がある |
+| Worker の CPU 時間 | 2.6 秒の音声で 3 ms、30 秒の音声で 28 ms。Workers Free の上限は 1 リクエスト 10 ms なので、10 秒を超える音声は上限を超える計算になる。このときの呼び出しは成功したが、Free プランで続けて使えるかは未確認 |
+| 合成音声の精度 | 日時、地名、カタカナ語を含む 30 秒の文まで、内容はすべて合っていた。差は句読点だけ |
+| 無音 | VAD なしでは「ご視聴ありがとうございました」と返った。`vad_filter` を有効にすると空文字になった |
+| 雑音だけ | VAD を有効にしていても、部屋の雑音 5.7 秒に対して「ありがとうございました」と返った。VAD は無音には効くが、雑音は通すことがある |
+| 失敗 | 約 10 回に 1 回、0.5 秒で失敗が返った。原因は未取得。Worker 側で 1 回だけ再試行するようにした |
+
+合成音声は発音が明瞭なので、上の精度は実力の上限に近い値である。記事に載せる精度の比較は、グラスのマイクで録った同じ音声を各サービスに通して測る（`next-steps.md` の「あとでやること」）。
 
 ## 7. 出典
 
