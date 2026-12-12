@@ -723,6 +723,25 @@ describe('voice input', () => {
     expect(headerShown()).toContain('⚠マイク未停止')
   })
 
+  it('shows the warning when the attempt is cancelled while a failing mic close is still in flight', async () => {
+    await bootVoice()
+    const closing = deferred<unknown>()
+    handleInput(CLICK)
+    await settle()
+    recorder.stopRecording.mockImplementationOnce(() => closing.promise)
+    handleInput(CLICK) // stop: the close is now in flight
+    await settle()
+    recorder.stopRecording.mockResolvedValue(null) // the cancel finds no session left to stop
+    handleInput(DOUBLE)
+    await settle()
+    expect(headerShown()).not.toContain('⚠マイク未停止')
+    closing.resolve(recording({ micClose: 'streaming' }))
+    await settle()
+    expect(getScreen().kind).toBe('idle')
+    expect(headerShown()).toContain('⚠マイク未停止')
+    expect(relay.transcribe).not.toHaveBeenCalled()
+  })
+
   it('does not open the mic when the recording screen could not be drawn', async () => {
     await bootVoice()
     sdk.rebuild.mockResolvedValueOnce(false)

@@ -356,13 +356,15 @@ async function finishVoice(attempt: VoiceAttempt): Promise<void> {
   }
 
   const rec = await stopRecording(VOICE_OWNER)
+  // Before the staleness check: whether the mic closed is a fact about the device, and it must reach the
+  // glasses even when this attempt was cancelled while the close was still in flight.
+  noteMicClose(rec?.micClose)
   if (stale(gen) || voice !== attempt) return
   if (!rec) {
     reportVoice('録音がありません')
     backToIdle('録音できませんでした')
     return
   }
-  noteMicClose(rec.micClose)
   const closeNote =
     rec.micClose === 'host' ? 'マイク停止: ホストが成功を返しました'
     : rec.micClose === 'quiet' ? 'マイク停止: 未確認（音声は届いていません）'
