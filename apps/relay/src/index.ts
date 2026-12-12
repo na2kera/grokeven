@@ -101,7 +101,9 @@ async function handleCreateRequest(request: Request, env: Env): Promise<Response
     // never retried automatically; the operator can abandon it.
     const delivered = e instanceof DispatchError ? e.delivered : "unknown";
     await markDispatchFailed(env, row.id, delivered);
-    console.log(JSON.stringify({ event: "dispatch_failed", request_id: row.id, delivered, reason: (e as Error).message }));
+    // DispatchError messages are written by the adapter and contain no secret; anything else is logged by class only.
+    const reason = e instanceof DispatchError ? e.message : e instanceof Error ? e.name : "unknown";
+    console.log(JSON.stringify({ event: "dispatch_failed", request_id: row.id, delivered, reason }));
     const fresh = await findById(env, ownerId, row.id);
     return json(toPublic(fresh ?? row), 202);
   }

@@ -76,7 +76,8 @@ class RoutineWebhookAdapter implements BotAdapter {
       });
     } catch (e) {
       // Connection-level failure: cannot tell whether the request body was received.
-      throw new DispatchError(`routine webhook fetch failed: ${(e as Error).message}`, "unknown");
+      // Only the error class: a runtime fetch message is not guaranteed to leave out the URL, and the URL is a secret.
+      throw new DispatchError(`routine webhook fetch failed (${e instanceof Error ? e.name : "unknown"})`, "unknown");
     }
     if (res.status >= 200 && res.status < 300) {
       return { kind: "sent", externalRunRef: res.headers.get("x-request-id") ?? undefined };
