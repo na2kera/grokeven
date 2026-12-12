@@ -2,7 +2,7 @@ import { transcribe, whoami } from '../api/relay.ts'
 import { recordedSeconds, startRecording, stopRecording } from '../audio/recorder.ts'
 import { createMicSpike, type MicSpike, type SpikePhase } from '../audio/spike.ts'
 import { getSettings, saveSettings, DEFAULT_BASE_URL, DEFAULT_FIXED_TEXT } from '../store/settings.ts'
-import { onScreenChange, refresh } from '../glasses/app.ts'
+import { onDiagnostics, onScreenChange, settingsChanged } from '../glasses/app.ts'
 import type { Screen } from '../glasses/state.ts'
 
 function escapeHtml(str: string): string {
@@ -12,7 +12,10 @@ function escapeHtml(str: string): string {
 function describe(screen: Screen): string {
   switch (screen.kind) {
     case 'unconfigured': return '未設定: 接続先と端末トークンを保存してください'
-    case 'idle': return '待機中（グラスでタップすると送信）'
+    case 'idle': return `待機中（グラスでタップすると${getSettings().inputMode === 'voice' ? '録音' : '送信'}）${screen.notice ? ` / ${screen.notice.replace(/\n/g, ' ')}` : ''}`
+    case 'recording': return '録音中（グラスでタップすると完了）'
+    case 'transcribing': return '文字起こし中…'
+    case 'confirm': return `確認待ち: 「${screen.text}」（選択: ${screen.choice === 'send' ? '送信' : '録り直し'}）`
     case 'sending': return '送信中…'
     case 'waiting': return `回答待ち (${screen.status}) request_id: ${screen.requestId}`
     case 'answer': return `回答あり (${screen.pages.length} ページ)`
@@ -29,7 +32,7 @@ export function mountPhoneUI(root: HTMLElement): void {
       h1 { font-size: 20px; margin-bottom: 12px; color: #7fb8ff; }
       .card { background: #1e1e1e; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
       label { display: block; font-size: 13px; color: #aaa; margin: 10px 0 4px; }
-      input, textarea { width: 100%; background: #2a2a2a; border: 1px solid #444; color: #e5e5e5;
+      input, textarea, select { width: 100%; background: #2a2a2a; border: 1px solid #444; color: #e5e5e5;
         border-radius: 4px; padding: 8px; font-size: 14px; }
       button { cursor: pointer; border: none; border-radius: 4px; padding: 10px 14px; font-size: 14px;
         width: 100%; margin-top: 10px; }
@@ -46,13 +49,19 @@ export function mountPhoneUI(root: HTMLElement): void {
     <div class="card">
       <div>グラスの状態</div>
       <div class="status" id="glasses-status">…</div>
+      <div class="status" id="glasses-diag"></div>
     </div>
     <div class="card">
       <label for="base-url">中継サーバー URL</label>
       <input id="base-url" type="url" value="${escapeHtml(s.baseUrl)}" placeholder="${DEFAULT_BASE_URL}" />
       <label for="device-token">端末トークン</label>
       <input id="device-token" type="password" value="${escapeHtml(s.deviceToken)}" autocomplete="off" />
-      <label for="fixed-text">タップで送る質問（Phase 2 固定文）</label>
+      <label for="input-mode">グラスのタップで行うこと</label>
+      <select id="input-mode">
+        <option value="voice"${s.inputMode === 'voice' ? ' selected' : ''}>音声で質問する（録音 → 確認 → 送信）</option>
+        <option value="fixed"${s.inputMode === 'fixed' ? ' selected' : ''}>下の固定文を送る</option>
+      </select>
+      <label for="fixed-text">固定文（「固定文を送る」のときに送る質問）</label>
       <textarea id="fixed-text" rows="2" placeholder="${DEFAULT_FIXED_TEXT}">${escapeHtml(s.fixedText)}</textarea>
       <button id="btn-save">保存</button>
       <button id="btn-test">接続テスト</button>
@@ -74,15 +83,20 @@ export function mountPhoneUI(root: HTMLElement): void {
   onScreenChange(screen => {
     statusEl.textContent = describe(screen)
   })
+  const diagEl = $('#glasses-diag')
+  onDiagnostics(text => {
+    diagEl.textContent = text
+  })
 
   $('#btn-save').addEventListener('click', async () => {
     await saveSettings({
       baseUrl: $<HTMLInputElement>('#base-url').value.trim() || DEFAULT_BASE_URL,
       deviceToken: $<HTMLInputElement>('#device-token').value.trim(),
       fixedText: $<HTMLTextAreaElement>('#fixed-text').value.trim() || DEFAULT_FIXED_TEXT,
+      inputMode: $<HTMLSelectElement>('#input-mode').value === 'fixed' ? 'fixed' : 'voice',
     })
     testEl.textContent = '保存しました'
-    refresh()
+    settingsChanged()
   })
 
   $('#btn-test').addEventListener('click', async () => {
@@ -109,6 +123,7 @@ export function runMicSpikeForDev(seconds: number): void {
   setTimeout(() => button.click(), 1500 + seconds * 1000)
 }
 
+const SPIKE_OWNER = 'phone-spike'
 let micSpike: MicSpike | null = null
 
 /** The app left the foreground (glasses event or hidden WebView): never keep recording or send audio unattended. */
@@ -129,9 +144,9 @@ const BUTTON_LABEL: Record<SpikePhase, string> = {
 
 function mountMicSpike(button: HTMLButtonElement, vadEl: HTMLInputElement, out: HTMLElement): void {
   micSpike = createMicSpike({
-    startRecording,
-    stopRecording,
-    recordedSeconds,
+    startRecording: onLimit => startRecording(onLimit, SPIKE_OWNER),
+    stopRecording: () => stopRecording(SPIKE_OWNER),
+    recordedSeconds: () => recordedSeconds(SPIKE_OWNER),
     transcribe,
     getVad: () => vadEl.checked,
     render: ({ phase, text }) => {

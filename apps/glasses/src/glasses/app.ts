@@ -4,27 +4,36 @@ import {
   RebuildPageContainer,
   OsEventTypeList,
 } from '@evenrealities/even_hub_sdk'
-import { abandonRequest, createRequest, getRequest, RelayError, type RelayRequest } from '../api/relay.ts'
+import { abandonRequest, createRequest, getRequest, RelayError, transcribe, type RelayRequest } from '../api/relay.ts'
+import { MAX_WALL_MS, startRecording, stopRecording, type LimitReason } from '../audio/recorder.ts'
+import { formatStats } from '../audio/stats.ts'
 import { getPending, getSettings, isConfigured, setPending, type PendingRequest } from '../store/settings.ts'
 import { buildScreen, centeredMessage, CONTAINER_TOTAL, paginate, wrapText } from './layout.ts'
 import {
   type Input,
   type Screen,
+  confirmLines,
   footerFor,
   headerFor,
   idlePreview,
   pollInterval,
+  RECORDING_MESSAGE,
   screenForRequest,
+  toggleChoice,
+  TRANSCRIBING_MESSAGE,
   turnPage,
+  voiceIdleLines,
   waitingMessage,
   WAIT_LIMIT_MS,
 } from './state.ts'
 
 /**
  * Glasses controller. Concurrency model:
- * - `generation` increments whenever the user starts or ends a request; every async continuation
- *   (relay responses, poll timers) checks it and drops stale results.
+ * - `generation` increments whenever the user starts or ends a request or a voice attempt; every async
+ *   continuation (relay responses, poll timers, mic and transcription results) checks it and drops stale results.
  * - `busy` serializes user-initiated relay calls (send, abandon) so a second tap cannot double-post.
+ *   It never wraps recording: stop and cancel must always get through.
+ * - `voice` holds the one voice attempt in progress (mic opening, recording, or closing + speech-to-text).
  * - `disposed` stops every continuation after exit.
  */
 let bridge: EvenAppBridge | null = null
@@ -35,6 +44,62 @@ let generation = 0
 let busy = false
 let disposed = false
 const listeners = new Set<(s: Screen) => void>()
+
+/** The mic is shared with the phone-screen test; this flow only ever stops its own recording. */
+const VOICE_OWNER = 'glasses'
+/** Relay limit for a question (apps/relay MAX_TEXT_LENGTH). */
+const MAX_QUESTION_LENGTH = 2000
+
+interface VoiceAttempt {
+  gen: number
+  phase: 'starting' | 'recording' | 'finishing'
+  /** A stop (tap, 30 s cap, deadline) that arrived while the mic was still opening. */
+  pendingStop: boolean
+  abort: AbortController | null
+}
+let voice: VoiceAttempt | null = null
+
+// ---------- diagnostics (mirrored on the phone screen, so one screenshot explains a device test) ----------
+
+const DIAG_EVENTS = 8
+let inputLog: string[] = []
+let lastVoiceReport = ''
+const diagListeners = new Set<(text: string) => void>()
+
+function diagnosticsText(): string {
+  const parts: string[] = []
+  if (lastVoiceReport) parts.push(`直近の音声入力:\n${lastVoiceReport}`)
+  if (inputLog.length) parts.push(`直近の操作: ${inputLog.join(' → ')}`)
+  return parts.join('\n\n')
+}
+
+function emitDiagnostics(): void {
+  const text = diagnosticsText()
+  for (const fn of diagListeners) fn(text)
+}
+
+export function onDiagnostics(fn: (text: string) => void): () => void {
+  diagListeners.add(fn)
+  fn(diagnosticsText())
+  return () => diagListeners.delete(fn)
+}
+
+/** Lifecycle and input events as the host delivers them, with the gap since the previous one. */
+let lastLoggedAt = 0
+export function logEvent(label: string): void {
+  const now = Date.now()
+  const gap = lastLoggedAt ? `+${((now - lastLoggedAt) / 1000).toFixed(1)}s` : ''
+  lastLoggedAt = now
+  inputLog = [...inputLog, gap ? `${label}(${gap})` : label].slice(-DIAG_EVENTS)
+  emitDiagnostics()
+}
+
+function reportVoice(text: string): void {
+  lastVoiceReport = text
+  emitDiagnostics()
+}
+
+// ---------- screen ----------
 
 export function onScreenChange(fn: (s: Screen) => void): () => void {
   listeners.add(fn)
@@ -54,12 +119,13 @@ function setScreen(next: Screen): void {
 }
 
 const pagesOf = (text: string) => paginate(wrapText(text))
+const voiceMode = () => getSettings().inputMode === 'voice'
 
 export async function initGlasses(evenBridge: EvenAppBridge): Promise<void> {
   bridge = evenBridge
   disposed = false
   screen = initialScreen()
-  const payload = buildScreen(headerFor(screen), bodyLines(), footerFor(screen))
+  const payload = buildScreen(headerFor(screen), bodyLines(), footer())
   await bridge.createStartUpPageContainer(
     new CreateStartUpPageContainer({ containerTotalNum: CONTAINER_TOTAL, textObject: payload }),
   )
@@ -79,12 +145,15 @@ function initialScreen(): Screen {
   return { kind: 'idle' }
 }
 
-/** Called on FOREGROUND_ENTER and after phone-side settings changes. */
+const inVoiceFlow = () => screen.kind === 'recording' || screen.kind === 'transcribing' || screen.kind === 'confirm'
+
+/** Called on FOREGROUND_ENTER. Never restarts or re-sends anything; it only brings the display up to date. */
 export function refresh(): void {
   if (disposed) return
   if (!isConfigured()) {
     if (screen.kind !== 'unconfigured') {
       cancelPoll()
+      abandonVoice()
       setScreen({ kind: 'unconfigured' })
     }
     return
@@ -97,7 +166,28 @@ export function refresh(): void {
       schedulePoll(0)
     } else setScreen({ kind: 'idle' })
   } else if (screen.kind === 'waiting') schedulePoll(0)
-  else render()
+  else if (screen.kind === 'recording') {
+    // No redraw while audio is streaming. Timers may have been frozen in the background, so enforce the
+    // limit by the clock instead of trusting the recorder's timer.
+    if (Date.now() - screen.startedAt >= MAX_WALL_MS) requestVoiceStop()
+  } else render()
+}
+
+/** The phone-side settings were saved: a voice attempt in progress must not continue under new settings. */
+export function settingsChanged(): void {
+  if (disposed) return
+  if (inVoiceFlow()) cancelVoice('設定を変更したため、音声入力をやめました')
+  refresh()
+}
+
+/** The glasses app left the foreground on the glasses: the user can no longer see what the mic is doing. */
+export function leftForeground(): void {
+  if (disposed) return
+  if (inVoiceFlow()) cancelVoice('アプリが背面に移ったため、音声入力をやめました')
+}
+
+function footer(): string {
+  return footerFor(screen, voiceMode() ? 'voice' : 'fixed')
 }
 
 function bodyLines(): string[] {
@@ -105,7 +195,13 @@ function bodyLines(): string[] {
     case 'unconfigured':
       return centeredMessage('スマホ側の画面で\n接続先と端末トークンを設定してください')
     case 'idle':
-      return idlePreview(getSettings().fixedText)
+      return voiceMode() ? centeredMessage(voiceIdleLines(screen.notice).join('\n')) : idlePreview(getSettings().fixedText)
+    case 'recording':
+      return centeredMessage(RECORDING_MESSAGE)
+    case 'transcribing':
+      return centeredMessage(TRANSCRIBING_MESSAGE)
+    case 'confirm':
+      return confirmLines(screen.text, screen.choice)
     case 'sending':
       return centeredMessage('送信しています…')
     case 'waiting':
@@ -120,6 +216,7 @@ function bodyLines(): string[] {
 // Rebuilds are serialized (navigateven idiom): overlapping BLE writes could apply out of order.
 let renderInFlight = false
 let renderDirty = false
+let renderWaiters: Array<() => void> = []
 
 function render(): void {
   if (renderInFlight) {
@@ -129,13 +226,19 @@ function render(): void {
   void renderLoop()
 }
 
+/** Resolves once the display shows the current screen (or immediately when nothing is being drawn). */
+function rendered(): Promise<void> {
+  if (!renderInFlight) return Promise.resolve()
+  return new Promise(resolve => renderWaiters.push(resolve))
+}
+
 async function renderLoop(): Promise<void> {
   if (!bridge) return
   renderInFlight = true
   try {
     do {
       renderDirty = false
-      const payload = buildScreen(headerFor(screen), bodyLines(), footerFor(screen))
+      const payload = buildScreen(headerFor(screen), bodyLines(), footer())
       try {
         const ok = await bridge.rebuildPageContainer(
           new RebuildPageContainer({ containerTotalNum: CONTAINER_TOTAL, textObject: payload }),
@@ -147,24 +250,163 @@ async function renderLoop(): Promise<void> {
     } while (renderDirty && !disposed)
   } finally {
     renderInFlight = false
+    const waiters = renderWaiters
+    renderWaiters = []
+    for (const resolve of waiters) resolve()
   }
+}
+
+// ---------- voice flow ----------
+
+const CLOSE_WARNING = '⚠ マイクを閉じられませんでした\nアプリを開き直してください'
+
+/** Idle (or "record again" on the confirm screen) -> recording. */
+async function startVoice(): Promise<void> {
+  if (disposed || voice || !isConfigured()) return
+  if (screen.kind !== 'idle' && screen.kind !== 'confirm') return
+  const gen = ++generation
+  const attempt: VoiceAttempt = { gen, phase: 'starting', pendingStop: false, abort: null }
+  voice = attempt
+  setScreen({ kind: 'recording', startedAt: Date.now() })
+  // Draw "recording" before the mic opens, so the display is not rewritten while audio is streaming.
+  await rendered()
+  if (stale(gen) || voice !== attempt) return
+  try {
+    await startRecording(reason => onVoiceLimit(attempt, reason), VOICE_OWNER)
+  } catch (e) {
+    if (stale(gen) || voice !== attempt) return
+    voice = null
+    reportVoice(`開始失敗: ${(e as Error).message}`)
+    const busyElsewhere = (e as Error).message === 'already recording'
+    setScreen({ kind: 'idle', notice: busyElsewhere ? 'スマホ側でマイクを使用中です' : 'マイクを開始できませんでした' })
+    return
+  }
+  // Cancelled while opening: cancelVoice() has already asked the recorder to stop this owner's recording.
+  if (stale(gen) || voice !== attempt) return
+  attempt.phase = 'recording'
+  if (attempt.pendingStop) void finishVoice(attempt)
+}
+
+function onVoiceLimit(attempt: VoiceAttempt, _reason: LimitReason): void {
+  if (voice !== attempt || stale(attempt.gen)) return
+  requestVoiceStop()
+}
+
+/** Tap, 30 s cap or deadline. While the mic is still opening the stop is remembered, never dropped. */
+function requestVoiceStop(): void {
+  const attempt = voice
+  if (!attempt) return
+  if (attempt.phase === 'starting') attempt.pendingStop = true
+  else if (attempt.phase === 'recording') void finishVoice(attempt)
+}
+
+/** recording -> transcribing -> confirm (or back to idle with a reason). Runs at most once per attempt. */
+async function finishVoice(attempt: VoiceAttempt): Promise<void> {
+  if (voice !== attempt || attempt.phase !== 'recording') return
+  attempt.phase = 'finishing'
+  const gen = attempt.gen
+  setScreen({ kind: 'transcribing' })
+  const stoppedAt = Date.now()
+  const backToIdle = (notice: string) => {
+    voice = null
+    setScreen({ kind: 'idle', notice })
+  }
+
+  const rec = await stopRecording(VOICE_OWNER)
+  if (stale(gen) || voice !== attempt) return
+  if (!rec) {
+    reportVoice('録音がありません')
+    backToIdle('録音できませんでした')
+    return
+  }
+  const closeNote =
+    rec.micClose === 'host' ? 'マイク停止: ホストが成功を返しました'
+    : rec.micClose === 'quiet' ? 'マイク停止: 未確認（音声は届いていません）'
+    : '⚠ マイクを閉じられませんでした（音声が届き続けています）'
+  const header = `${formatStats(rec.stats)}\n${rec.limit ? `自動停止: ${rec.limit}\n` : ''}${closeNote}`
+  const warn = rec.micClose === 'streaming' ? `\n${CLOSE_WARNING}` : ''
+  if (rec.pcm.length === 0) {
+    reportVoice(header)
+    backToIdle(`音声が届きませんでした${warn}`)
+    return
+  }
+
+  attempt.abort = new AbortController()
+  let text: string
+  try {
+    const t = await transcribe(rec.pcm, { vad: true, signal: attempt.abort.signal })
+    if (stale(gen) || voice !== attempt) return
+    text = t.text.trim()
+    reportVoice(`${header}\n文字起こし: ${text === '' ? '（空）' : `${text.length} 文字`} / 停止から ${((Date.now() - stoppedAt) / 1000).toFixed(1)} 秒（うちモデル ${(t.elapsed_ms / 1000).toFixed(1)} 秒）`)
+  } catch (e) {
+    if (stale(gen) || voice !== attempt) return
+    reportVoice(`${header}\n文字起こし失敗: ${(e as Error).message}`)
+    // Not the retryable error screen: its tap means "re-send a request", and there is no request yet.
+    const reason =
+      e instanceof RelayError && e.code === 'unauthorized' ? '認証に失敗しました\nスマホ側で端末トークンを確認してください'
+      : e instanceof RelayError && e.code === 'network' ? '通信できませんでした'
+      : '文字起こしに失敗しました'
+    backToIdle(`${reason}${warn}`)
+    return
+  }
+  if (text === '') {
+    backToIdle(`聞き取れませんでした${warn}`)
+    return
+  }
+  voice = null
+  setScreen({ kind: 'confirm', text: text.slice(0, MAX_QUESTION_LENGTH), choice: 'send' })
+}
+
+/** Drops the voice attempt without touching the screen. The mic close keeps running in the recorder. */
+function abandonVoice(): void {
+  const attempt = voice
+  voice = null
+  if (!attempt) return
+  generation++
+  attempt.abort?.abort()
+  // Owner-scoped: this can only stop a recording this flow started, never the phone-screen test's.
+  void stopRecording(VOICE_OWNER)
+}
+
+/** Ends recording / transcribing / confirm without sending anything. The recognized text is forgotten. */
+function cancelVoice(notice: string): void {
+  if (!voice && !inVoiceFlow()) return
+  if (voice) abandonVoice()
+  else generation++
+  setScreen({ kind: 'idle', notice })
+}
+
+/** Dev only (simulator): jump to the confirm screen to check its layout without speaking. */
+export function devShowConfirm(text: string): void {
+  if (!import.meta.env.DEV || disposed || voice || screen.kind !== 'idle') return
+  generation++
+  setScreen({ kind: 'confirm', text: text.slice(0, MAX_QUESTION_LENGTH), choice: 'send' })
 }
 
 // ---------- request flow ----------
 
-export async function sendQuestion(): Promise<void> {
-  if (busy || disposed || screen.kind !== 'idle' || !isConfigured()) return
+/**
+ * Sends a question. `text` is the confirmed transcript (voice mode) or the text to re-send after an error.
+ * Without `text` it resumes an earlier create that never answered, or sends the fixed text in fixed mode.
+ */
+export async function sendQuestion(text?: string): Promise<void> {
+  if (busy || disposed || !isConfigured()) return
+  if (screen.kind !== 'idle' && screen.kind !== 'confirm') return
+  // A pending entry without request_id means an earlier create never answered. Reuse ITS key and text so the
+  // relay's idempotency returns the same request, but only when that is the question being sent now: a new
+  // transcript must never go out under an old key, or be replaced by the old text.
+  const prior = getPending()
+  const resumable = prior && !prior.requestId && prior.text ? prior : null
+  const { conversationId, fixedText } = getSettings()
+  const wanted = text ?? (resumable ? resumable.text : voiceMode() ? null : fixedText)
+  if (!wanted) return
   busy = true
   const gen = ++generation
   try {
-    const { conversationId, fixedText } = getSettings()
-    // A pending entry without request_id means an earlier create never answered: reuse ITS key and text
-    // so the relay's idempotency returns the same request instead of creating a second one.
-    const prior = getPending()
     const pending: PendingRequest =
-      prior && !prior.requestId && prior.text
-        ? prior
-        : { clientRequestId: crypto.randomUUID(), requestId: null, conversationId, text: fixedText, startedAt: Date.now() }
+      resumable && resumable.text === wanted
+        ? resumable
+        : { clientRequestId: crypto.randomUUID(), requestId: null, conversationId, text: wanted, startedAt: Date.now() }
     await setPending(pending)
     if (stale(gen)) return
     setScreen({ kind: 'sending' })
@@ -173,7 +415,7 @@ export async function sendQuestion(): Promise<void> {
       req = await createRequest({ conversationId: pending.conversationId, clientRequestId: pending.clientRequestId, text: pending.text })
     } catch (e) {
       if (stale(gen)) return
-      await handleRelayError(e, null, gen)
+      await handleRelayError(e, null, gen, pending.text)
       return
     }
     if (stale(gen)) return
@@ -242,20 +484,23 @@ async function poll(gen: number): Promise<void> {
   }
 }
 
-/** Errors keep the pending entry (except not_found): the relay may still finish it, and 409 would block otherwise. */
-async function handleRelayError(e: unknown, requestId: string | null, gen: number): Promise<void> {
+/**
+ * Errors keep the pending entry (except not_found): the relay may still finish it, and 409 would block otherwise.
+ * `text` is the question that was being sent, kept on the error screen so a retry re-sends exactly that.
+ */
+async function handleRelayError(e: unknown, requestId: string | null, gen: number, text?: string): Promise<void> {
   cancelPoll()
   if (stale(gen)) return
   if (e instanceof RelayError) {
     switch (e.code) {
       case 'unauthorized':
-        setScreen({ kind: 'error', message: '認証に失敗しました\nスマホ側で端末トークンを確認してください', requestId, retryable: true })
+        setScreen({ kind: 'error', message: '認証に失敗しました\nスマホ側で端末トークンを確認してください', requestId, retryable: true, text })
         return
       case 'in_flight':
         // The relay still has an unfinished request we do not know about (e.g. storage was lost). Nothing to resume.
         await setPending(null)
         if (stale(gen)) return
-        setScreen({ kind: 'error', message: '前の依頼がまだ処理中です\nしばらく待ってから再試行してください', requestId, retryable: true })
+        setScreen({ kind: 'error', message: '前の依頼がまだ処理中です\nしばらく待ってから再試行してください', requestId, retryable: true, text })
         return
       case 'not_found':
         await setPending(null)
@@ -263,15 +508,15 @@ async function handleRelayError(e: unknown, requestId: string | null, gen: numbe
         setScreen({ kind: 'error', message: '依頼が見つかりません', requestId: null, retryable: false })
         return
       case 'network':
-        setScreen({ kind: 'error', message: '通信できませんでした\nスマホの接続を確認してください', requestId, retryable: true })
+        setScreen({ kind: 'error', message: '通信できませんでした\nスマホの接続を確認してください', requestId, retryable: true, text })
         return
       case 'server':
-        setScreen({ kind: 'error', message: `中継サーバーのエラー (${e.status ?? '?'})`, requestId, retryable: true })
+        setScreen({ kind: 'error', message: `中継サーバーのエラー (${e.status ?? '?'})`, requestId, retryable: true, text })
         return
     }
   }
   console.error(e)
-  setScreen({ kind: 'error', message: '予期しないエラーが発生しました', requestId, retryable: true })
+  setScreen({ kind: 'error', message: '予期しないエラーが発生しました', requestId, retryable: true, text })
 }
 
 async function abandonCurrent(): Promise<void> {
@@ -322,13 +567,31 @@ export function handleInput(eventType: OsEventTypeList): void {
   if (disposed) return
   const input = toInput(eventType)
   if (!input) return
+  logEvent(`${input}@${screen.kind}`)
   switch (screen.kind) {
     case 'unconfigured':
       if (input === 'double') void bridge?.shutDownPageContainer(1)
       break
     case 'idle':
-      if (input === 'click') void sendQuestion()
-      else if (input === 'double') void bridge?.shutDownPageContainer(1)
+      if (input === 'click') {
+        // Voice mode: an earlier create that never answered is finished first, exactly as on reopen.
+        if (voiceMode() && !(getPending() && !getPending()!.requestId)) void startVoice()
+        else void sendQuestion()
+      } else if (input === 'double') void bridge?.shutDownPageContainer(1)
+      break
+    case 'recording':
+      if (input === 'click') requestVoiceStop()
+      else if (input === 'double') cancelVoice('録音をやめました')
+      break
+    case 'transcribing':
+      if (input === 'double') cancelVoice('音声入力をやめました')
+      break
+    case 'confirm':
+      if (busy) break
+      if (input === 'up' || input === 'down') setScreen({ ...screen, choice: toggleChoice(screen.choice) })
+      else if (input === 'double') cancelVoice('送信をやめました')
+      else if (screen.choice === 'send') void sendQuestion(screen.text)
+      else void startVoice()
       break
     case 'sending':
       break
@@ -353,14 +616,19 @@ export function handleInput(eventType: OsEventTypeList): void {
         if (screen.requestId && getPending()?.requestId === screen.requestId) resume(screen.requestId)
         else {
           generation++
+          // Voice mode: "back" gives the question up, so the next tap records a new one instead of
+          // re-sending this one. (Fixed mode keeps it: the next tap sends the same text under the same key.)
+          if (voiceMode() && getPending() && !getPending()!.requestId) void setPending(null)
           setScreen(isConfigured() ? { kind: 'idle' } : { kind: 'unconfigured' })
         }
       } else if (input === 'click' && screen.retryable) {
         if (screen.requestId) resume(screen.requestId)
         else {
+          // Re-send exactly the question that failed (never the fixed text by accident).
+          const text = screen.text
           generation++
           setScreen({ kind: 'idle' })
-          void sendQuestion()
+          void sendQuestion(text)
         }
       }
       break
@@ -368,8 +636,8 @@ export function handleInput(eventType: OsEventTypeList): void {
 }
 
 export function dispose(): void {
+  abandonVoice()
   disposed = true
   generation++
   cancelPoll()
 }
-

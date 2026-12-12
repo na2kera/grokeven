@@ -1,16 +1,28 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { RelayRequest } from '../src/api/relay.ts'
+import type { RelayRequest, Transcription } from '../src/api/relay.ts'
+import type { Recording } from '../src/audio/recorder.ts'
+import { computeStats } from '../src/audio/stats.ts'
+import { confirmLines } from '../src/glasses/state.ts'
+import { LINES_PER_PAGE } from '../src/glasses/layout.ts'
 
 // ---- mocks (must be declared before importing the module under test) ----
 const relay = vi.hoisted(() => ({
   createRequest: vi.fn<(i: { conversationId: string; clientRequestId: string; text: string }) => Promise<RelayRequest>>(),
   getRequest: vi.fn<(id: string) => Promise<RelayRequest>>(),
   abandonRequest: vi.fn<(id: string) => Promise<RelayRequest>>(),
+  transcribe: vi.fn<(pcm: Uint8Array, opts: { vad: boolean; signal?: AbortSignal }) => Promise<Transcription>>(),
 }))
 vi.mock('../src/api/relay.ts', async importOriginal => {
   const orig = await importOriginal<typeof import('../src/api/relay.ts')>()
   return { ...orig, ...relay }
 })
+
+// The recorder is mocked like the relay: the controller is tested against its contract, not the mic.
+const recorder = vi.hoisted(() => ({
+  startRecording: vi.fn<(onLimit: (r: 'cap' | 'deadline') => void, owner?: string) => Promise<void>>(),
+  stopRecording: vi.fn<(owner?: string) => Promise<unknown>>(),
+}))
+vi.mock('../src/audio/recorder.ts', () => ({ ...recorder, MAX_WALL_MS: 31000 }))
 
 const sdk = vi.hoisted(() => ({
   rebuild: vi.fn(async () => true),
@@ -66,10 +78,10 @@ const req = (over: Partial<RelayRequest> = {}): RelayRequest => ({
 const tick = () => new Promise(r => setTimeout(r, 0))
 const flush = async (n = 4) => { for (let i = 0; i < n; i++) await tick() }
 
-async function boot() {
+async function boot(inputMode: 'voice' | 'fixed' = 'fixed') {
   localStorage.clear()
   await initSettingsStore(bridge)
-  await saveSettings({ deviceToken: 'tok', fixedText: 'テスト' })
+  await saveSettings({ deviceToken: 'tok', fixedText: 'テスト', inputMode })
   await initGlasses(bridge)
 }
 
@@ -79,6 +91,9 @@ beforeEach(async () => {
   relay.createRequest.mockReset()
   relay.getRequest.mockReset()
   relay.abandonRequest.mockReset()
+  relay.transcribe.mockReset()
+  recorder.startRecording.mockReset()
+  recorder.stopRecording.mockReset()
 })
 afterEach(() => {
   dispose()
@@ -253,5 +268,378 @@ describe('glasses app', () => {
     await vi.advanceTimersByTimeAsync(5000)
     expect(sdk.rebuild.mock.calls.length).toBe(rebuilds)
     expect(relay.getRequest).not.toHaveBeenCalled()
+  })
+})
+
+// ---------- voice input ----------
+
+const UP = 1, DOWN = 2
+function deferred<T>() {
+  let resolve!: (v: T) => void
+  let reject!: (e: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+const recording = (over: Partial<Recording> = {}): Recording => {
+  const pcm = new Uint8Array(3200).fill(1)
+  return { pcm, stats: computeStats({ chunkSizes: [1600, 1600], arrivals: [50, 100], startedAt: 0, stoppedAt: 150, pcm }), limit: null, micClose: 'host', ...over }
+}
+const heard = (text: string): Transcription => ({ text, audio_seconds: 1, elapsed_ms: 900, model: 'm', vad: true })
+
+/** Boot in voice mode with a mic that opens, closes and hears `text`. Returns the limit trigger of the last start. */
+async function bootVoice(text = '明日の天気は？') {
+  await boot('voice')
+  let onLimit: ((r: 'cap' | 'deadline') => void) | null = null
+  recorder.startRecording.mockImplementation(async cb => { onLimit = cb })
+  recorder.stopRecording.mockResolvedValue(recording())
+  relay.transcribe.mockResolvedValue(heard(text))
+  return { limit: (r: 'cap' | 'deadline') => onLimit!(r) }
+}
+
+describe('voice input', () => {
+  it('records on tap, shows the transcript for confirmation, and sends exactly that text', async () => {
+    await bootVoice()
+    relay.createRequest.mockResolvedValue(req({ status: 'completed', answer: '晴れです' }))
+    handleInput(CLICK)
+    await flush()
+    expect(getScreen().kind).toBe('recording')
+    expect(recorder.startRecording).toHaveBeenCalledWith(expect.any(Function), 'glasses')
+    expect(relay.createRequest).not.toHaveBeenCalled()
+
+    handleInput(CLICK)
+    await flush()
+    expect(recorder.stopRecording).toHaveBeenCalledWith('glasses')
+    expect(relay.transcribe.mock.calls[0][1].vad).toBe(true)
+    expect(getScreen()).toMatchObject({ kind: 'confirm', text: '明日の天気は？', choice: 'send' })
+    expect(relay.createRequest).not.toHaveBeenCalled() // nothing is sent before the confirming tap
+    expect(getPending()).toBeNull() // an unconfirmed transcript is not stored
+
+    handleInput(CLICK)
+    await flush()
+    expect(relay.createRequest).toHaveBeenCalledWith(expect.objectContaining({ text: '明日の天気は？' }))
+    expect(getScreen().kind).toBe('answer')
+  })
+
+  it('draws the recording screen before the mic opens and does not redraw while recording', async () => {
+    await bootVoice()
+    const draw = deferred<boolean>()
+    sdk.rebuild.mockImplementationOnce(() => draw.promise)
+    handleInput(CLICK)
+    await flush()
+    expect(recorder.startRecording).not.toHaveBeenCalled()
+    draw.resolve(true)
+    await flush()
+    expect(recorder.startRecording).toHaveBeenCalledTimes(1)
+    const rebuilds = sdk.rebuild.mock.calls.length
+    app.refresh()
+    await flush()
+    expect(sdk.rebuild.mock.calls.length).toBe(rebuilds)
+  })
+
+  it('remembers a tap and a limit that arrive while the mic is opening, and stops exactly once', async () => {
+    await bootVoice()
+    const open = deferred<void>()
+    let onLimit!: (r: 'cap' | 'deadline') => void
+    recorder.startRecording.mockImplementationOnce(cb => { onLimit = cb; return open.promise })
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK) // stop requested while still opening
+    onLimit('deadline')
+    await flush()
+    expect(recorder.stopRecording).not.toHaveBeenCalled()
+    expect(getScreen().kind).toBe('recording')
+    open.resolve()
+    await flush()
+    expect(recorder.stopRecording).toHaveBeenCalledTimes(1)
+    expect(relay.transcribe).toHaveBeenCalledTimes(1)
+    expect(getScreen().kind).toBe('confirm')
+  })
+
+  it('a tap and the 30 s cap at the same moment still stop and transcribe once', async () => {
+    const { limit } = await bootVoice()
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK)
+    limit('cap')
+    handleInput(CLICK)
+    await flush()
+    expect(recorder.stopRecording).toHaveBeenCalledTimes(1)
+    expect(relay.transcribe).toHaveBeenCalledTimes(1)
+  })
+
+  it('stops by the clock on return to the foreground when timers were frozen', async () => {
+    await bootVoice()
+    handleInput(CLICK)
+    await flush()
+    vi.setSystemTime(Date.now() + 40_000)
+    app.refresh()
+    await flush()
+    expect(recorder.stopRecording).toHaveBeenCalledTimes(1)
+    expect(getScreen().kind).toBe('confirm')
+  })
+
+  it('double tap cancels while opening: the late open is ignored and nothing is transcribed or sent', async () => {
+    await bootVoice()
+    const open = deferred<void>()
+    recorder.startRecording.mockImplementationOnce(() => open.promise)
+    recorder.stopRecording.mockResolvedValue(null)
+    handleInput(CLICK)
+    await flush()
+    handleInput(DOUBLE)
+    expect(getScreen()).toMatchObject({ kind: 'idle', notice: '録音をやめました' })
+    open.reject(new Error('cancelled'))
+    await flush()
+    expect(getScreen().kind).toBe('idle')
+    expect(relay.transcribe).not.toHaveBeenCalled()
+    expect(relay.createRequest).not.toHaveBeenCalled()
+  })
+
+  it('cancel while the mic is closing ignores the late recording', async () => {
+    await bootVoice()
+    const closing = deferred<unknown>()
+    handleInput(CLICK)
+    await flush()
+    recorder.stopRecording.mockImplementationOnce(() => closing.promise)
+    handleInput(CLICK)
+    await flush()
+    expect(getScreen().kind).toBe('transcribing')
+    handleInput(DOUBLE)
+    closing.resolve(recording())
+    await flush()
+    expect(getScreen()).toMatchObject({ kind: 'idle', notice: '音声入力をやめました' })
+    expect(relay.transcribe).not.toHaveBeenCalled()
+  })
+
+  it('cancel during speech-to-text aborts the request and ignores a late transcript', async () => {
+    await bootVoice()
+    const stt = deferred<Transcription>()
+    let signal: AbortSignal | undefined
+    relay.transcribe.mockImplementationOnce((_p, o) => { signal = o.signal; return stt.promise })
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK)
+    await flush()
+    handleInput(DOUBLE)
+    expect(signal!.aborted).toBe(true)
+    stt.resolve(heard('遅れて届いた'))
+    await flush()
+    expect(getScreen().kind).toBe('idle')
+    expect(relay.createRequest).not.toHaveBeenCalled()
+  })
+
+  it('leaving the foreground cancels recording, speech-to-text and the confirm screen without sending', async () => {
+    await bootVoice()
+    handleInput(CLICK)
+    await flush()
+    app.leftForeground()
+    expect(getScreen().kind).toBe('idle')
+    expect(recorder.stopRecording).toHaveBeenCalledWith('glasses')
+
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK)
+    await flush()
+    expect(getScreen().kind).toBe('confirm')
+    app.leftForeground()
+    expect(getScreen().kind).toBe('idle')
+    handleInput(DOUBLE) // would exit; must not send
+    expect(relay.createRequest).not.toHaveBeenCalled()
+  })
+
+  it('dispose mid-recording stops the mic and ignores everything that arrives later', async () => {
+    await bootVoice()
+    const stt = deferred<Transcription>()
+    relay.transcribe.mockImplementationOnce(() => stt.promise)
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK)
+    await flush()
+    const rebuilds = sdk.rebuild.mock.calls.length
+    dispose()
+    stt.resolve(heard('遅れて届いた'))
+    await flush()
+    expect(sdk.rebuild.mock.calls.length).toBe(rebuilds)
+    expect(relay.createRequest).not.toHaveBeenCalled()
+  })
+
+  it('a refused start (mic in use by the phone-screen test) never stops the other recording', async () => {
+    await bootVoice()
+    recorder.startRecording.mockRejectedValueOnce(new Error('already recording'))
+    handleInput(CLICK)
+    await flush()
+    expect(getScreen()).toMatchObject({ kind: 'idle', notice: 'スマホ側でマイクを使用中です' })
+    expect(recorder.stopRecording).not.toHaveBeenCalled()
+    handleInput(DOUBLE)
+    expect(recorder.stopRecording).not.toHaveBeenCalled()
+  })
+
+  it('returns to idle with a reason when nothing was heard, when no audio arrived, and when speech-to-text fails', async () => {
+    await bootVoice('')
+    const say = async () => { handleInput(CLICK); await flush(); handleInput(CLICK); await flush() }
+    await say()
+    expect(getScreen()).toMatchObject({ kind: 'idle', notice: '聞き取れませんでした' })
+
+    recorder.stopRecording.mockResolvedValueOnce(recording({ pcm: new Uint8Array(0) }))
+    await say()
+    expect(getScreen()).toMatchObject({ kind: 'idle', notice: '音声が届きませんでした' })
+
+    const { RelayError } = await import('../src/api/relay.ts')
+    relay.transcribe.mockRejectedValueOnce(new RelayError('server error 502', 'server', 502))
+    await say()
+    // not the retryable error screen: its tap would mean "re-send a request"
+    expect(getScreen()).toMatchObject({ kind: 'idle', notice: '文字起こしに失敗しました' })
+    expect(relay.createRequest).not.toHaveBeenCalled()
+  })
+
+  it('warns when the mic could not be closed', async () => {
+    await bootVoice('')
+    recorder.stopRecording.mockResolvedValueOnce(recording({ micClose: 'streaming' }))
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK)
+    await flush()
+    expect((getScreen() as { notice?: string }).notice).toContain('マイクを閉じられませんでした')
+  })
+
+  it('swipe chooses, "record again" starts a new recording, double tap discards', async () => {
+    await bootVoice('一回目')
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK)
+    await flush()
+    handleInput(DOWN)
+    expect(getScreen()).toMatchObject({ kind: 'confirm', choice: 'retry' })
+    handleInput(UP)
+    expect(getScreen()).toMatchObject({ choice: 'send' })
+    handleInput(DOWN)
+    relay.transcribe.mockResolvedValue(heard('二回目'))
+    handleInput(CLICK) // record again
+    await flush()
+    expect(getScreen().kind).toBe('recording')
+    expect(recorder.startRecording).toHaveBeenCalledTimes(2)
+    handleInput(CLICK)
+    await flush()
+    expect(getScreen()).toMatchObject({ kind: 'confirm', text: '二回目', choice: 'send' })
+    handleInput(DOUBLE)
+    expect(getScreen()).toMatchObject({ kind: 'idle', notice: '送信をやめました' })
+    expect(relay.createRequest).not.toHaveBeenCalled()
+  })
+
+  it('keeps the choice line when the transcript is long, and still sends the full text', async () => {
+    const long = '長い質問です。'.repeat(40)
+    const lines = confirmLines(long, 'send')
+    expect(lines.length).toBe(LINES_PER_PAGE)
+    expect(lines[lines.length - 1]).toContain('▶ 送信')
+    expect(lines.some(l => l === '…')).toBe(true)
+
+    await bootVoice(long)
+    relay.createRequest.mockResolvedValue(req())
+    relay.getRequest.mockResolvedValue(req())
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK)
+    await flush()
+    expect(relay.createRequest).toHaveBeenCalledWith(expect.objectContaining({ text: long }))
+  })
+
+  it('retries a failed send with the same text and key, never with the fixed text', async () => {
+    await bootVoice('再送する質問')
+    const { RelayError } = await import('../src/api/relay.ts')
+    relay.createRequest.mockRejectedValueOnce(new RelayError('net', 'network')).mockResolvedValue(req({ status: 'completed', answer: 'ok' }))
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK)
+    await flush()
+    expect(getScreen()).toMatchObject({ kind: 'error', retryable: true, text: '再送する質問' })
+    handleInput(CLICK) // retry
+    await flush()
+    const [first, second] = relay.createRequest.mock.calls.map(c => c[0])
+    expect(second.text).toBe('再送する質問')
+    expect(second.clientRequestId).toBe(first.clientRequestId)
+    expect(getScreen().kind).toBe('answer')
+  })
+
+  it('retries after "in flight" with the same text even though the pending entry was cleared', async () => {
+    await bootVoice('もう一度')
+    const { RelayError } = await import('../src/api/relay.ts')
+    relay.createRequest.mockRejectedValueOnce(new RelayError('busy', 'in_flight', 409)).mockResolvedValue(req({ status: 'completed', answer: 'ok' }))
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK)
+    await flush()
+    expect(getPending()).toBeNull()
+    handleInput(CLICK) // retry
+    await flush()
+    expect(relay.createRequest.mock.calls[1][0].text).toBe('もう一度')
+  })
+
+  it('"back" from a failed send gives the question up: the next tap records a new one', async () => {
+    await bootVoice('古い質問')
+    const { RelayError } = await import('../src/api/relay.ts')
+    relay.createRequest.mockRejectedValueOnce(new RelayError('net', 'network')).mockResolvedValue(req({ status: 'completed', answer: 'ok' }))
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK)
+    await flush()
+    handleInput(DOUBLE) // back
+    await flush()
+    expect(getScreen().kind).toBe('idle')
+    expect(getPending()).toBeNull()
+    relay.transcribe.mockResolvedValue(heard('新しい質問'))
+    handleInput(CLICK)
+    await flush()
+    expect(getScreen().kind).toBe('recording')
+    handleInput(CLICK)
+    await flush()
+    handleInput(CLICK)
+    await flush()
+    expect(relay.createRequest.mock.calls[1][0].text).toBe('新しい質問')
+  })
+
+  it('reopen finishes a confirmed question whose send never answered, with the same key', async () => {
+    await bootVoice()
+    await setPending({ clientRequestId: 'old-key', requestId: null, conversationId: 'c', text: '確認済みの質問', startedAt: Date.now() })
+    relay.createRequest.mockResolvedValue(req({ status: 'completed', answer: 'ok' }))
+    await loadModules()
+    await initSettingsStore(bridge)
+    await initGlasses(bridge)
+    await flush()
+    expect(relay.createRequest).toHaveBeenCalledWith(expect.objectContaining({ clientRequestId: 'old-key', text: '確認済みの質問' }))
+    expect(recorder.startRecording).not.toHaveBeenCalled()
+  })
+
+  it('saving settings mid-recording cancels the attempt; losing the token goes to unconfigured', async () => {
+    await bootVoice()
+    handleInput(CLICK)
+    await flush()
+    app.settingsChanged()
+    expect(getScreen().kind).toBe('idle')
+    expect(recorder.stopRecording).toHaveBeenCalledWith('glasses')
+
+    handleInput(CLICK)
+    await flush()
+    await saveSettings({ deviceToken: '' })
+    app.settingsChanged()
+    expect(getScreen().kind).toBe('unconfigured')
+    handleInput(CLICK)
+    await flush()
+    expect(relay.transcribe).not.toHaveBeenCalled()
+  })
+
+  it('fixed mode still sends the fixed text on tap and never opens the mic', async () => {
+    await boot('fixed')
+    relay.createRequest.mockResolvedValue(req({ status: 'completed', answer: 'ok' }))
+    handleInput(CLICK)
+    await flush()
+    expect(relay.createRequest).toHaveBeenCalledWith(expect.objectContaining({ text: 'テスト' }))
+    expect(recorder.startRecording).not.toHaveBeenCalled()
   })
 })

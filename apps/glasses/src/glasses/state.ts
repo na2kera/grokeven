@@ -2,13 +2,24 @@
 import type { RelayRequest, RequestStatus } from '../api/relay.ts'
 import { LINES_PER_PAGE, wrapText } from './layout.ts'
 
+export type InputMode = 'voice' | 'fixed'
+export type ConfirmChoice = 'send' | 'retry'
+
 export type Screen =
   | { kind: 'unconfigured' }
-  | { kind: 'idle' }
+  /** `notice`: why the last voice attempt ended without a question (shown once, above the prompt). */
+  | { kind: 'idle'; notice?: string }
+  /** Mic opening or open. One screen for both, so nothing is redrawn while audio is streaming. */
+  | { kind: 'recording'; startedAt: number }
+  /** Mic closing, then speech-to-text. */
+  | { kind: 'transcribing' }
+  /** The recognized question, waiting for the user to send it or record again. Nothing is sent before this tap. */
+  | { kind: 'confirm'; text: string; choice: ConfirmChoice }
   | { kind: 'sending' }
   | { kind: 'waiting'; requestId: string; startedAt: number; status: RequestStatus; timedOut: boolean }
   | { kind: 'answer'; requestId: string; pages: string[][]; page: number }
-  | { kind: 'error'; message: string; requestId: string | null; retryable: boolean }
+  /** `text`: the question to re-send on retry when there is no request to resume. */
+  | { kind: 'error'; message: string; requestId: string | null; retryable: boolean; text?: string }
 
 export type AnswerScreen = Extract<Screen, { kind: 'answer' }>
 export type Input = 'click' | 'double' | 'up' | 'down'
@@ -44,17 +55,52 @@ export function waitingMessage(status: RequestStatus, elapsedMs: number, timedOu
   return `${known}\n回答を待っています… ${secs}秒`
 }
 
-/** The idle screen shows the question that a tap will send, truncated to fit one body. */
+function fitOneBody(lines: string[], maxLines = LINES_PER_PAGE): string[] {
+  if (lines.length <= maxLines) return lines
+  return [...lines.slice(0, maxLines - 1), '…']
+}
+
+/** The idle screen in fixed mode shows the question that a tap will send, truncated to fit one body. */
 export function idlePreview(fixedText: string): string[] {
-  const lines = wrapText(`タップで送信:\n「${fixedText}」`)
-  if (lines.length <= LINES_PER_PAGE) return lines
-  return [...lines.slice(0, LINES_PER_PAGE - 1), '…']
+  return fitOneBody(wrapText(`タップで送信:\n「${fixedText}」`))
+}
+
+/** The idle screen in voice mode: what a tap does, plus why the last attempt produced nothing. */
+export function voiceIdleLines(notice?: string): string[] {
+  return fitOneBody(wrapText(`${notice ? `${notice}\n\n` : ''}タップして質問を話してください`))
+}
+
+export const RECORDING_MESSAGE = '録音中…\n話し終えたらタップ\n（最長30秒）'
+export const TRANSCRIBING_MESSAGE = '文字にしています…'
+
+/** Lines kept for the recognized text on the confirm screen; the rest of the body holds the choice. */
+export const CONFIRM_TEXT_LINES = LINES_PER_PAGE - 2
+
+export function choiceLine(choice: ConfirmChoice): string {
+  return choice === 'send' ? '▶ 送信　　　録り直し' : '　 送信　　▶ 録り直し'
+}
+
+/**
+ * Confirm screen body: the recognized text (truncated with "…" when it does not fit; the full text is still
+ * what gets sent), a blank line, and the choice.
+ */
+export function confirmLines(text: string, choice: ConfirmChoice): string[] {
+  const shown = fitOneBody(wrapText(`「${text}」`), CONFIRM_TEXT_LINES)
+  const pad = Array<string>(CONFIRM_TEXT_LINES - shown.length + 1).fill('')
+  return [...shown, ...pad, choiceLine(choice)]
+}
+
+export function toggleChoice(choice: ConfirmChoice): ConfirmChoice {
+  return choice === 'send' ? 'retry' : 'send'
 }
 
 export function headerFor(screen: Screen): string {
   switch (screen.kind) {
     case 'unconfigured': return 'Bot Relay  未設定'
     case 'idle': return 'Bot Relay'
+    case 'recording': return 'Bot Relay  録音中'
+    case 'transcribing': return 'Bot Relay  文字起こし中'
+    case 'confirm': return 'Bot Relay  確認'
     case 'sending': return 'Bot Relay  送信中'
     case 'waiting': return `Bot Relay  ${screen.timedOut ? '時間超過' : STATUS_LABEL[screen.status]}`
     case 'answer': return `回答  ${screen.page + 1}/${screen.pages.length}`
@@ -62,10 +108,13 @@ export function headerFor(screen: Screen): string {
   }
 }
 
-export function footerFor(screen: Screen): string {
+export function footerFor(screen: Screen, mode: InputMode = 'fixed'): string {
   switch (screen.kind) {
     case 'unconfigured': return '2回タップ: 終了'
-    case 'idle': return 'タップ: 送信   2回タップ: 終了'
+    case 'idle': return mode === 'voice' ? 'タップ: 録音   2回タップ: 終了' : 'タップ: 送信   2回タップ: 終了'
+    case 'recording': return 'タップ: 完了   2回タップ: やめる'
+    case 'transcribing': return '2回タップ: やめる'
+    case 'confirm': return 'スワイプ: 選択  タップ: 決定  2回: やめる'
     case 'sending': return ' '
     case 'waiting': return screen.timedOut ? 'タップ: 再確認   2回: 中断' : '2回タップ: 中断'
     case 'answer': return 'スワイプ: ページ  タップ: 新規  2回: 終了'

@@ -5,8 +5,10 @@ export interface Settings {
   baseUrl: string
   /** Device token issued for this phone (never bundled in the app). */
   deviceToken: string
-  /** Phase 2: the fixed question sent on tap. */
+  /** The fixed question sent on tap when inputMode is "fixed". */
   fixedText: string
+  /** "voice": a tap on the glasses records a spoken question. "fixed": a tap sends fixedText (Phase 2 behaviour). */
+  inputMode: 'voice' | 'fixed'
   /** App-side conversation id (groups follow-ups on the relay side). */
   conversationId: string
 }
@@ -42,6 +44,7 @@ let settings: Settings = {
   baseUrl: DEFAULT_BASE_URL,
   deviceToken: '',
   fixedText: DEFAULT_FIXED_TEXT,
+  inputMode: 'voice',
   conversationId: '',
 }
 let pending: PendingRequest | null = null
@@ -150,6 +153,7 @@ export async function initSettingsStore(evenBridge: EvenAppBridge | null): Promi
     baseUrl: ((typeof s.baseUrl === 'string' && s.baseUrl.trim()) || DEFAULT_BASE_URL).replace(/\/+$/, ''),
     deviceToken: typeof s.deviceToken === 'string' ? s.deviceToken : '',
     fixedText: (typeof s.fixedText === 'string' && s.fixedText.trim()) || DEFAULT_FIXED_TEXT,
+    inputMode: s.inputMode === 'fixed' ? 'fixed' : 'voice',
     conversationId: (typeof s.conversationId === 'string' && s.conversationId) || crypto.randomUUID(),
   }
   if (seeded || !stored?.conversationId) await writeBoth(KEY_SETTINGS, settings)

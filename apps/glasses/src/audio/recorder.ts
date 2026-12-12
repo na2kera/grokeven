@@ -57,6 +57,8 @@ interface Session {
   deadline: ReturnType<typeof setTimeout>
   /** false until this session asks the host to open: audio before that belongs to an earlier recording */
   accepting: boolean
+  /** who started it; a stop from anyone else is ignored */
+  owner: string
 }
 
 let bridge: EvenAppBridge | null = null
@@ -84,8 +86,8 @@ export function micMaybeLeftOpen(): boolean {
   return micMaybeOpen && session === null && !starting
 }
 
-export function recordedSeconds(): { seconds: number; events: number } {
-  if (!session) return { seconds: 0, events: 0 }
+export function recordedSeconds(owner = 'default'): { seconds: number; events: number } {
+  if (!session || session.owner !== owner) return { seconds: 0, events: 0 }
   return { seconds: session.bytes / 32000, events: session.chunkSizes.length }
 }
 
@@ -140,8 +142,10 @@ function signalLimit(s: Session, reason: LimitReason): void {
  * Opens the glasses mic. Throws when the host refuses (permission denied, glasses not connected, ...),
  * or when the recording was stopped or the app disposed while the mic was still opening.
  * `onLimit` fires at most once, possibly before this promise resolves.
+ * The mic is shared by the glasses flow and the phone-screen test: `owner` names the caller, and only the
+ * same owner can stop the recording.
  */
-export async function startRecording(onLimit: (reason: LimitReason) => void): Promise<void> {
+export async function startRecording(onLimit: (reason: LimitReason) => void, owner = 'default'): Promise<void> {
   if (!bridge) throw new Error('bridge not ready')
   if (disposed) throw new Error('disposed')
   if (session || starting) throw new Error('already recording')
@@ -150,6 +154,7 @@ export async function startRecording(onLimit: (reason: LimitReason) => void): Pr
     chunks: [], chunkSizes: [], arrivals: [], bytes: 0, startedAt: performance.now(), limit: null, onLimit,
     deadline: setTimeout(() => signalLimit(s, 'deadline'), MAX_WALL_MS),
     accepting: false,
+    owner,
   }
   session = s
   try {
@@ -215,10 +220,11 @@ export function onAudioFrame(audio: { audioPcm?: unknown }): void {
 
 /**
  * Closes the mic and returns what was captured. When nothing is being recorded it returns null, after
- * retrying a close the host has not confirmed yet.
+ * retrying a close the host has not confirmed yet. A recording started by another owner is left alone.
  */
-export async function stopRecording(): Promise<Recording | null> {
+export async function stopRecording(owner = 'default'): Promise<Recording | null> {
   const s = session
+  if (s && s.owner !== owner) return null
   if (!s) {
     if (micMaybeOpen && !starting) await closeMic()
     return null
