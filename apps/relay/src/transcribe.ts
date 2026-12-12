@@ -85,7 +85,10 @@ async function transcribe(pcm: Uint8Array, vad: boolean, env: Env): Promise<Resp
   for (let attempt = 1; ; attempt++) {
     try {
       const result = await withDeadline(env.AI.run(MODEL, input), started + DEADLINE_MS - Date.now());
-      const text = typeof result?.text === "string" ? result.text.trim() : "";
+      // Silence comes back as text: "" (checked in production 2026-12-12). No text field at all means the
+      // response changed shape, which must not be shown to the user as "heard nothing".
+      if (typeof result?.text !== "string") throw new ShapeError();
+      const text = result.text.trim();
       const elapsedMs = Date.now() - started;
       console.log(JSON.stringify({ event: "transcription", audio_seconds: audioSeconds, elapsed_ms: elapsedMs, vad, attempt, empty: text === "" }));
       return json({ text, audio_seconds: Number(audioSeconds.toFixed(2)), elapsed_ms: elapsedMs, model: MODEL, vad });
@@ -101,6 +104,13 @@ async function transcribe(pcm: Uint8Array, vad: boolean, env: Env): Promise<Resp
 }
 
 export class DeadlineError extends Error {}
+
+class ShapeError extends Error {
+  constructor() {
+    super("unexpected response shape");
+    this.name = "ShapeError";
+  }
+}
 
 export function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {

@@ -2,7 +2,7 @@ import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import worker from "../src/index";
 import type { Env } from "../src/env";
-import { CANDIDATES } from "../src/compare";
+import { CANDIDATES, runCandidates, type Candidate, type Shared } from "../src/compare";
 import { createLimiter } from "../src/transcribe";
 
 const AUTH = { authorization: "Bearer test-device-token", "content-type": "application/octet-stream" };
@@ -67,6 +67,8 @@ describe("POST /v1/transcriptions/compare", () => {
     expect(body.rows.map((r: any) => r.id)).toEqual(["turbo-vad", "turbo", "turbo-hint", "whisper", "nova-3"]);
     expect(body.rows.map((r: any) => r.text)).toEqual(["無音除去ありの結果", "無音除去なしの結果", "ヒントありの結果", "旧モデルの結果", "ノヴァの結果"]);
     expect(body.rows.every((r: any) => r.error === null && typeof r.elapsed_ms === "number")).toBe(true);
+    expect(body.audio_bytes).toBe(64000);
+    expect(body.rows.map((r: any) => r.usd_per_minute)).toEqual([0.000513, 0.000513, 0.000513, 0.000453, 0.0052]);
 
     expect(calls.map((c) => c.model)).toEqual(CANDIDATES.map((c) => c.model));
     const [vad, plain, hint, old, nova] = calls;
@@ -120,11 +122,24 @@ describe("POST /v1/transcriptions/compare", () => {
     expect(rows.find((r: any) => r.id === "whisper")).toMatchObject({ text: null, error: "ShapeError" });
   });
 
-  it("treats a VAD response without text as empty, and a non-VAD one as a shape error", async () => {
-    const { env: e } = fakeEnv((c) => (c.model.includes("turbo") ? {} : undefined));
+  it("treats a response without a text field as a shape error for every setting, VAD included", async () => {
+    const { env: e } = fakeEnv((c) => (c.model.includes("turbo") ? { error: "something else" } : undefined));
     const rows = ((await (await post(e, tone())).json()) as any).rows;
-    expect(rows.find((r: any) => r.id === "turbo-vad")).toMatchObject({ text: "", error: null });
+    expect(rows.find((r: any) => r.id === "turbo-vad")).toMatchObject({ text: null, error: "ShapeError", keys: ["error"] });
     expect(rows.find((r: any) => r.id === "turbo")).toMatchObject({ text: null, error: "ShapeError" });
+  });
+
+  it("keeps an empty transcript as a result and reports the response keys", async () => {
+    const { env: e } = fakeEnv((c) => (c.model.includes("turbo") ? { text: "", transcription_info: {} } : undefined));
+    const rows = ((await (await post(e, tone())).json()) as any).rows;
+    expect(rows.find((r: any) => r.id === "turbo-vad")).toMatchObject({ text: "", error: null, keys: ["text", "transcription_info"], usage: null });
+  });
+
+  it("passes through only the numeric usage fields a model reports", async () => {
+    const { env: e } = fakeEnv((c) => (c.model.includes("turbo") ? { text: "はい", usage: { audio_seconds: 2, note: "秘密" } } : undefined));
+    const rows = ((await (await post(e, tone())).json()) as any).rows;
+    expect(rows.find((r: any) => r.id === "turbo").usage).toEqual({ audio_seconds: 2 });
+    expect(rows.find((r: any) => r.id === "whisper").usage).toBeNull();
   });
 
   it("can run a subset with ?only=", async () => {
@@ -142,6 +157,51 @@ describe("POST /v1/transcriptions/compare", () => {
     expect((await post(e, tone(1).slice(0, 31999))).status).toBe(400);
     expect(calls.length).toBe(0);
     expect((await worker.fetch(new Request("http://x/v1/transcriptions/compare", { headers: AUTH }), e)).status).toBe(404);
+  });
+});
+
+describe("runCandidates", () => {
+  const shared: Shared = { wav: new Uint8Array(44), wavBase64: () => "" };
+  const candidate = (id: string, run: () => Promise<unknown>): Candidate => ({
+    id, label: id, model: `m/${id}`, usdPerMinute: 0.001, run, read: (raw) => (raw as any)?.text,
+  });
+  const never = () => new Promise<unknown>(() => {});
+
+  it("does not start the next model while an abandoned one may still be running", async () => {
+    let thirdStarted = false;
+    const rows = await runCandidates(
+      {} as Env,
+      [
+        candidate("a", async () => ({ text: "ok" })),
+        candidate("b", never),
+        candidate("c", async () => {
+          thirdStarted = true;
+          return { text: "late" };
+        }),
+      ],
+      shared,
+      1,
+      { candidateDeadlineMs: 30, totalBudgetMs: 5000 },
+    );
+    expect(rows.map((r) => [r.id, r.text, r.error])).toEqual([
+      ["a", "ok", null],
+      ["b", null, "timeout"],
+      ["c", null, "not_run_after_timeout"],
+    ]);
+    expect(thirdStarted).toBe(false);
+  });
+
+  it("stops starting models when the time budget is nearly used up, and still returns every row", async () => {
+    const slow = () => new Promise<unknown>((resolve) => setTimeout(() => resolve({ text: "slow" }), 60));
+    const rows = await runCandidates({} as Env, [candidate("a", slow), candidate("b", slow), candidate("c", slow)], shared, 1, {
+      candidateDeadlineMs: 1000,
+      totalBudgetMs: 2050,
+    });
+    expect(rows.length).toBe(3);
+    expect(rows[0]).toMatchObject({ text: "slow", error: null });
+    // 2050 ms budget, 60 ms used: less than the 2000 ms reserve remains for the second model
+    expect(rows[1]).toMatchObject({ text: null, error: "not_run_time_budget" });
+    expect(rows[2].error).toBe("not_run_time_budget");
   });
 });
 

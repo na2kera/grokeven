@@ -143,9 +143,16 @@ describe("POST /v1/transcriptions", () => {
   });
 
   it("returns an empty text when the model hears nothing", async () => {
-    const { env: e } = fakeEnv(() => ({}));
+    const { env: e } = fakeEnv(() => ({ text: "" }));
     const body = (await (await post(e, tone())).json()) as any;
     expect(body.text).toBe("");
+  });
+
+  it("treats a response without a text field as a failure, not as silence", async () => {
+    const { env: e, calls } = fakeEnv(() => ({ error: "changed" }));
+    const res = await post(e, tone());
+    expect(res.status).toBe(502);
+    expect(calls.length).toBe(2);
   });
 
   it("rejects empty, too short, odd-length and oversized audio before calling the model", async () => {
