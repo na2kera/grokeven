@@ -216,3 +216,14 @@ Even Hub シミュレーター（v0.9.5、automation API）で `apps/glasses` �
 - スマホ側画面で端末トークンを保存、「接続テスト」OK。Origin は `http://127.0.0.1:<ポート>`、UA は iPhone OS 18_7 の WebKit。本番 CORS は `*` のまま維持（決定理由は local-dev.md）。
 - グラス側: タップ → 送信 → 待機 → 回答表示まで成功。2 回タップの中断・終了も成功。
 - 未確認: スワイプのページ送り（回答が短く 1 ページに収まったため）。固定文を長い回答を求める文に変えて再確認する。
+- 追記（同日）: 固定文を長い回答を求める文に変えて再試行し、スワイプのページ送りも実機で成功。Phase 2 は実機で完了。
+
+## Phase 3 事前調査（2026-12-12、公式 Even Hub docs）
+
+- 音声形式: 両ソースとも「PCM 16 kHz, signed 16-bit little-endian, mono」。シミュレーターは 100 ms ごとに 1 イベント（3,200 バイト / 1,600 サンプル）で、実機と同じ形式とされる。
+- 取得: `audioControl(true, AudioInputSource.Glasses)`。グラスのマイクは先に `createStartUpPageContainer` が必要。データは `onEvenHubEvent` の `audioEvent.audioPcm`（Uint8Array）。
+- 権限名: `g2-microphone`（グラス）/ `phone-microphone`（スマホ）。`name` と `desc`（1〜300 文字）が必須。初回利用時のプロンプトの有無は記載なし。
+- 制限: 最大録音時間の記載なし。バックグラウンドでは録音が中断されうるので、復帰時に同じソースで再開する指針（background-lifecycle）。iOS の WKWebView はバックグラウンド後に JS やタイマーが動く保証なし。
+- SDK: 0.0.11 でマイクソース選択、0.0.14 で `direction` / `speakerRole` 追加。最新 0.0.16（使用中）。
+- シミュレーターの音声入力: `--aid <device>` でホストの入力デバイスを選べる。自動化 API に音声の注入アクションはない。
+- 出典: hub.evenrealities.com/docs/build/device-apis, /docs/ship/packaging, /docs/test/simulator, /docs/reference/changelog, /docs/build/background-lifecycle
