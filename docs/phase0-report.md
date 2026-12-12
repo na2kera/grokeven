@@ -21,6 +21,8 @@ G2 アプリ ──(Bearer DEVICE_TOKEN)──▶ Workers POST /v1/requests ─�
 G2 アプリ ◀──(2 秒ポーリング)── Workers GET /v1/requests/{id} ◀── D1（status=completed, answer）
 ```
 
+この図は Phase 0（2026-10-19）時点のもの。その後の変更（ポーリングの間隔は 2 秒から 5 秒、15 秒へと延びる。音声入力。Bot の途中経過）は `architecture.md` にある。
+
 ## 完了条件と結果
 
 | 条件 | 結果 | 根拠 |

@@ -52,7 +52,7 @@ class ManualAdapter implements BotAdapter {
 
 /**
  * Posts to a Grok Bot routine webhook URL.
- * The auth scheme (where the secret key goes) is NOT yet verified; see docs/phase0-research.md.
+ * The auth scheme was verified in Phase 0 (docs/phase0-report.md): the key goes in the Authorization header.
  * The secret goes in ROUTINE_WEBHOOK_AUTH_HEADER (default "Authorization", sent as "Bearer <secret>").
  * Payload is what the routine was instructed to read: { text, request_id, result_url, result_token }, plus
  * progress_url for interim updates (a routine that does not know it simply ignores the field).

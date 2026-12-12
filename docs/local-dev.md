@@ -27,8 +27,8 @@ npm run glasses -- pack       # .ehpk 作成（evenhub pack）
 
 1. `.dev.vars.example` を `.dev.vars` にコピーし値を埋める（git 管理外）
 2. `wrangler.jsonc` の `BOT_ADAPTER`
-   - `manual`: Bot には何も送らない。`POST /v1/requests` の応答に `manual_dispatch`（result_url, result_token）が付くので、それを手動でルーチンに送る
-   - `routine-webhook`: 依頼作成時に `ROUTINE_WEBHOOK_URL` へ POST する（認証方式は検証後に確定）
+   - `manual`: Bot には何も送らない。`POST /v1/requests` の応答に `manual_dispatch`（result_url, progress_url, result_token）が付くので、それを手動でルーチンに送る
+   - `routine-webhook`: 依頼作成時に `ROUTINE_WEBHOOK_URL` へ POST する。認証は `Authorization: Bearer <ROUTINE_WEBHOOK_SECRET>`（Phase 0 で確認済み）
 
 ## 起動
 
@@ -66,6 +66,7 @@ node scripts/send-to-routine.mjs "今日の東京の天気は？" test-001
 3. スマホ側画面で中継 URL（既定値のまま）と端末トークン（`apps/relay/.dev.vars.production` の `DEVICE_TOKEN`）を保存し、「接続テスト」で `origin=...` を確認する
    - 実機の Origin は `http://127.0.0.1:<ポート>`（2026-12-11 に iPhone で確認。ポートは Even アプリ側の採番で固定の保証なし）。認証がベアラートークンのみで CORS を絞っても防御がほぼ増えず、ポート固定の絞り込みは実機を壊すリスクだけが残るため、本番の `ALLOWED_ORIGINS` は `*` のまま維持する（Codex 確認済み）
 4. グラス側（音声入力、既定）: 長押ししている間だけ録音（離すと完了）、またはタップで録音開始 → 話す → タップで完了 → 文字起こし → 確認画面（スワイプで「送信／録り直し」、タップで決定、2 回タップでやめる）→ 待機 → 回答。回答画面はスワイプでページ、タップで新しい質問、2 回タップで終了
+   - 他の Bot に確認するような時間のかかる質問では、待機画面に Bot の途中経過（状況の文と途中の回答）が出る。長いときはスワイプでページを送る。最終回答が届くと回答の画面に切り替わる
    - スマホ側画面の「グラスのタップで行うこと」を「下の固定文を送る」にすると、タップで固定文を送る動作に戻る
    - スマホ側画面の「グラスの状態」に、直近の音声入力の統計と操作の履歴が出る
 
