@@ -1,5 +1,5 @@
 import type { Transcription } from '../api/relay.ts'
-import type { LimitReason, Recording } from './recorder.ts'
+import type { CloseResult, LimitReason, Recording } from './recorder.ts'
 import { formatStats } from './stats.ts'
 
 /**
@@ -34,11 +34,10 @@ export interface MicSpike {
   phase: () => SpikePhase
 }
 
-const MIC_OPEN_WARNING = '⚠ マイクを閉じたことを確認できませんでした。アプリを開き直してください。'
-const CLOSE_NOTE = {
+const CLOSE_NOTE: Record<CloseResult, string> = {
   host: 'マイク停止: ホストが成功を返しました',
-  silence: 'マイク停止: ホストの応答は成功以外でしたが、音声が止まったことを確認しました',
-  none: MIC_OPEN_WARNING,
+  quiet: 'マイク停止: 未確認（ホストは成功を返しませんでした。音声は届いていません）',
+  streaming: '⚠ マイクを閉じられませんでした。音声が届き続けています。アプリを開き直してください。',
 }
 const LIMIT_NOTE: Record<LimitReason, string> = {
   cap: '30 秒の上限で自動停止しました',
@@ -110,7 +109,7 @@ export function createMicSpike(deps: SpikeDeps): MicSpike {
       }
       const notes = [formatStats(rec.stats)]
       if (rec.limit) notes.push(LIMIT_NOTE[rec.limit])
-      notes.push(CLOSE_NOTE[rec.micClosedBy ?? 'none'])
+      notes.push(CLOSE_NOTE[rec.micClose])
       const header = notes.join('\n')
       if (rec.pcm.length === 0) {
         show(header)
@@ -148,8 +147,8 @@ export function createMicSpike(deps: SpikeDeps): MicSpike {
     show(`${reason}ため、録音を破棄しました（送信していません）`)
     const gen = generation
     void deps.stopRecording().then(rec => {
-      if (disposed || gen !== generation || !rec || rec.micClosedBy) return
-      show(`${reason}ため、録音を破棄しました（送信していません）\n${MIC_OPEN_WARNING}`)
+      if (disposed || gen !== generation || !rec || rec.micClose === 'host') return
+      show(`${reason}ため、録音を破棄しました（送信していません）\n${CLOSE_NOTE[rec.micClose]}`)
     })
   }
 

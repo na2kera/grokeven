@@ -106,9 +106,9 @@ describe('recorder', () => {
     expect(audioControl).toHaveBeenLastCalledWith(false, 'glasses')
     expect(r!.pcm.length).toBe(6400)
     expect(r!.stats.events).toBe(2)
-    expect(r).toMatchObject({ limit: null, micClosedBy: 'host' })
+    expect(r).toMatchObject({ limit: null, micClose: 'host' })
     expect(rec.isRecording()).toBe(false)
-    expect(rec.micLeftOpen()).toBe(false)
+    expect(rec.micMaybeLeftOpen()).toBe(false)
   })
 
   it('drops frames when not recording and after stop', async () => {
@@ -125,7 +125,7 @@ describe('recorder', () => {
     audioControl.mockResolvedValueOnce(false)
     await expect(rec.startRecording(() => {})).rejects.toThrow('マイクを開始できませんでした')
     expect(rec.isRecording()).toBe(false)
-    expect(rec.micLeftOpen()).toBe(false)
+    expect(rec.micMaybeLeftOpen()).toBe(false)
   })
 
   it('closes the mic when the open call fails with an unknown outcome', async () => {
@@ -133,7 +133,7 @@ describe('recorder', () => {
     await expect(rec.startRecording(() => {})).rejects.toThrow('bridge down')
     expect(audioControl).toHaveBeenLastCalledWith(false, 'glasses')
     expect(rec.isRecording()).toBe(false)
-    expect(rec.micLeftOpen()).toBe(false)
+    expect(rec.micMaybeLeftOpen()).toBe(false)
   })
 
   it('refuses a second start while recording', async () => {
@@ -166,7 +166,7 @@ describe('recorder', () => {
     expect(onLimit).toHaveBeenCalledWith('deadline')
   })
 
-  it('accepts silence as proof of a close the host did not confirm (the simulator answers false)', async () => {
+  it('does not treat silence as a confirmed close (the simulator answers false although the stream stops)', async () => {
     vi.useFakeTimers()
     await rec.startRecording(() => {})
     rec.onAudioFrame({ audioPcm: frame() })
@@ -174,12 +174,16 @@ describe('recorder', () => {
     const stop = rec.stopRecording()
     await vi.advanceTimersByTimeAsync(600)
     const r = await stop
-    expect(r!.micClosedBy).toBe('silence')
+    expect(r!.micClose).toBe('quiet')
     expect(audioControl.mock.calls.filter(c => c[0] === false).length).toBe(1)
-    expect(rec.micLeftOpen()).toBe(false)
+    // unconfirmed: still "maybe open", so later operations ask again
+    expect(rec.micMaybeLeftOpen()).toBe(true)
+    audioControl.mockResolvedValue(true)
+    expect(await rec.stopRecording()).toBeNull()
+    expect(rec.micMaybeLeftOpen()).toBe(false)
   })
 
-  it('reports the mic as left open only when audio keeps arriving after every refused close', async () => {
+  it('reports the mic as open when audio keeps arriving after every refused close', async () => {
     vi.useFakeTimers()
     await rec.startRecording(() => {})
     audioControl.mockResolvedValue(false)
@@ -187,43 +191,99 @@ describe('recorder', () => {
     const stop = rec.stopRecording()
     await vi.advanceTimersByTimeAsync(2000)
     const r = await stop
-    expect(r!.micClosedBy).toBeNull()
-    expect(audioControl.mock.calls.filter(c => c[0] === false).length).toBe(3)
-    expect(rec.micLeftOpen()).toBe(true)
-    // dispose retries; the stream has stopped by now, so silence confirms it
     clearInterval(stillStreaming)
-    rec.disposeRecorder()
-    await vi.advanceTimersByTimeAsync(600)
-    expect(rec.micLeftOpen()).toBe(false)
+    expect(r!.micClose).toBe('streaming')
+    expect(audioControl.mock.calls.filter(c => c[0] === false).length).toBe(3)
+    expect(rec.micMaybeLeftOpen()).toBe(true)
+    // the next start refuses while audio is still flowing after another round of attempts
+    const again = setInterval(() => rec.onAudioFrame({ audioPcm: frame() }), 100)
+    const start = rec.startRecording(() => {})
+    const failed = expect(start).rejects.toThrow('前回のマイクを閉じられませんでした')
+    await vi.advanceTimersByTimeAsync(2000)
+    await failed
+    clearInterval(again)
+    expect(audioControl.mock.calls.some(c => c[0] === true && audioControl.mock.calls.indexOf(c) > 0)).toBe(false)
   })
 
-  it('treats a rejected close like a refused one and closes a leftover mic before the next start', async () => {
+  it('starts again after a close that was only quiet, asking the host to close first', async () => {
     vi.useFakeTimers()
     await rec.startRecording(() => {})
     audioControl.mockRejectedValue(new Error('bridge down'))
-    const stillStreaming = setInterval(() => rec.onAudioFrame({ audioPcm: frame() }), 100)
     const stop = rec.stopRecording()
-    await vi.advanceTimersByTimeAsync(2000)
-    expect((await stop)!.micClosedBy).toBeNull()
-    clearInterval(stillStreaming)
+    await vi.advanceTimersByTimeAsync(600)
+    expect((await stop)!.micClose).toBe('quiet')
     audioControl.mockReset()
     audioControl.mockResolvedValue(true)
     await rec.startRecording(() => {})
     expect(audioControl.mock.calls.map(c => c[0])).toEqual([false, true])
   })
 
+  it('asks the host to close again when audio shows up while nothing is recording', async () => {
+    vi.useFakeTimers()
+    await rec.startRecording(() => {})
+    audioControl.mockResolvedValue(false)
+    const stop = rec.stopRecording()
+    await vi.advanceTimersByTimeAsync(600)
+    await stop
+    const before = audioControl.mock.calls.length
+    // frames still in flight right after the close are ignored
+    rec.onAudioFrame({ audioPcm: frame() })
+    expect(audioControl.mock.calls.length).toBe(before)
+    // the stream resumes later: one new close, not one per frame
+    await vi.advanceTimersByTimeAsync(1500)
+    audioControl.mockResolvedValue(true)
+    rec.onAudioFrame({ audioPcm: frame() })
+    rec.onAudioFrame({ audioPcm: frame() })
+    await vi.advanceTimersByTimeAsync(10)
+    expect(audioControl.mock.calls.length).toBe(before + 1)
+    expect(rec.micMaybeLeftOpen()).toBe(false)
+  })
+
+  it('finishes an old close, retries included, before a new start opens the mic', async () => {
+    vi.useFakeTimers()
+    await rec.startRecording(() => {})
+    // old close: host says no, and audio is still flowing for a while, so it settles and retries
+    audioControl.mockResolvedValueOnce(false)
+    const flowing = setInterval(() => rec.onAudioFrame({ audioPcm: frame() }), 100)
+    const stop = rec.stopRecording()
+    const onLimit = vi.fn()
+    const restart = rec.startRecording(onLimit)
+    // the old stream is still delivering at the 500 ms check, which forces the retry; it ends right after
+    await vi.advanceTimersByTimeAsync(550)
+    clearInterval(flowing)
+    await vi.advanceTimersByTimeAsync(700)
+    expect((await stop)!.micClose).toBe('host')
+    await restart
+    // every close belonging to the old recording happened before the new open, and none after it
+    const order = audioControl.mock.calls.map(c => c[0])
+    expect(order.lastIndexOf(true)).toBe(order.length - 1)
+    expect(rec.isRecording()).toBe(true)
+    rec.onAudioFrame({ audioPcm: frame() })
+    expect(rec.recordedSeconds().events).toBe(1)
+  })
+
   it('undoes an open that completes after stop was requested', async () => {
     const open = deferred<boolean>()
     audioControl.mockImplementationOnce(() => open.promise)
     const start = rec.startRecording(() => {})
+    await tick()
     const stop = rec.stopRecording()
     open.resolve(true)
     await expect(start).rejects.toThrow('cancelled')
-    expect((await stop)!.micClosedBy).toBe('host')
+    expect((await stop)!.micClose).toBe('host')
     // the close was queued behind the open, never before it
     expect(audioControl.mock.calls[0][0]).toBe(true)
     expect(audioControl.mock.calls.slice(1).every(c => c[0] === false)).toBe(true)
-    expect(rec.micLeftOpen()).toBe(false)
+    expect(rec.micMaybeLeftOpen()).toBe(false)
+  })
+
+  it('never opens the mic when stop is requested before the open has begun', async () => {
+    const start = rec.startRecording(() => {})
+    const stop = rec.stopRecording()
+    await expect(start).rejects.toThrow('cancelled')
+    await stop
+    expect(audioControl.mock.calls.some(c => c[0] === true)).toBe(false)
+    expect(rec.isRecording()).toBe(false)
   })
 
   it('closes the mic when the app is disposed mid-recording and accepts no new start', async () => {
@@ -239,12 +299,13 @@ describe('recorder', () => {
     const open = deferred<boolean>()
     audioControl.mockImplementationOnce(() => open.promise)
     const start = rec.startRecording(() => {})
+    await tick()
     rec.disposeRecorder()
     open.resolve(true)
     await expect(start).rejects.toThrow('cancelled')
     await tick()
     expect(audioControl).toHaveBeenLastCalledWith(false, 'glasses')
-    expect(rec.micLeftOpen()).toBe(false)
+    expect(rec.micMaybeLeftOpen()).toBe(false)
   })
 })
 
@@ -253,7 +314,7 @@ describe('mic spike controller', () => {
     pcm: frame(),
     stats: computeStats({ chunkSizes: [3200], arrivals: [100], startedAt: 0, stoppedAt: 200, pcm: frame() }),
     limit: null,
-    micClosedBy: 'host',
+    micClose: 'host',
     ...over,
   })
   const transcript = (text: string) => ({ text, audio_seconds: 0.1, elapsed_ms: 1000, model: 'm', vad: true })
@@ -334,23 +395,23 @@ describe('mic spike controller', () => {
 
   it('says how the mic close was confirmed', async () => {
     const { spike, deps, last } = setup()
-    deps.stopRecording.mockResolvedValueOnce(recording({ micClosedBy: 'silence' }))
+    deps.stopRecording.mockResolvedValueOnce(recording({ micClose: 'quiet' }))
     spike.toggle()
     await tick()
     spike.toggle()
     await tick()
-    expect(last().text).toContain('音声が止まったことを確認しました')
+    expect(last().text).toContain('マイク停止: 未確認')
     expect(last().text).not.toContain('⚠')
   })
 
   it('warns when the mic could not be closed', async () => {
     const { spike, deps, last } = setup()
-    deps.stopRecording.mockResolvedValueOnce(recording({ micClosedBy: null }))
+    deps.stopRecording.mockResolvedValueOnce(recording({ micClose: 'streaming' }))
     spike.toggle()
     await tick()
     spike.toggle()
     await tick()
-    expect(last().text).toContain('マイクを閉じたことを確認できませんでした')
+    expect(last().text).toContain('マイクを閉じられませんでした')
   })
 
   it('shows a failed start and a failed transcription, and recovers', async () => {
