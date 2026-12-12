@@ -1,5 +1,6 @@
 import type { Comparison, ComparisonRow, Transcription } from '../api/relay.ts'
-import { percent, scoreTranscript, type Score } from './cer.ts'
+import appManifest from '../../app.json'
+import { LENIENT_VARIANTS, percent, scoreTranscript, SCORING_VERSION, type Score } from './cer.ts'
 import type { CloseResult, LimitReason, Recording } from './recorder.ts'
 import { formatStats } from './stats.ts'
 
@@ -43,8 +44,12 @@ export interface Trial {
   trial: number
   at: string
   reference: Reference | null
+  app_version: string
   audio_seconds: number
+  audio_bytes: number
   capture: { events: number; coverage: number; peak: number; rms: number; mic_close: CloseResult }
+  /** How the scores were computed, so they can be reproduced or told apart after the rules change. */
+  scoring: { version: string; strict: string; lenient_variants: ReadonlyArray<readonly [string, string]> }
   /** from the stop tap to the last result, as seen by the phone (five calls one after another) */
   client_total_ms: number
   order: string
@@ -182,7 +187,10 @@ export function createMicSpike(deps: SpikeDeps): MicSpike {
         trial: trials.length + 1,
         at: new Date().toISOString(),
         reference,
+        app_version: appManifest.version,
         audio_seconds: c.audio_seconds,
+        audio_bytes: c.audio_bytes,
+        scoring: { version: SCORING_VERSION, strict: 'NFKC, lowercase, remove punctuation and whitespace except %; edit distance over code points / reference length', lenient_variants: LENIENT_VARIANTS },
         capture: { events: rec.stats.events, coverage: rec.stats.coverage, peak: rec.stats.peak, rms: rec.stats.rms, mic_close: rec.micClose },
         client_total_ms: Math.round(performance.now() - stoppedAt),
         order: c.order,

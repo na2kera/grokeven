@@ -335,10 +335,11 @@ describe('mic spike controller', () => {
   const transcript = (text: string) => ({ text, audio_seconds: 0.1, elapsed_ms: 1000, model: 'm', vad: true })
 
   const row = (id: string, text: string | null, over: Partial<ComparisonRow> = {}): ComparisonRow => ({
-    id, label: id, model: `m/${id}`, note: null, text, elapsed_ms: 900, usd: 0.00004, error: text === null ? 'Error 3040' : null, ...over,
+    id, label: id, model: `m/${id}`, note: null, text, elapsed_ms: 900, usd_per_minute: 0.000513, usd: 0.00004,
+    error: text === null ? 'Error 3040' : null, keys: text === null ? null : ['text'], usage: text === null ? null : { neurons: 3.5 }, ...over,
   })
   const comparison = (rows = [row('turbo-vad', '明日の東京の天気は?'), row('nova-3', '明日の東京の元気は'), row('whisper', null)]): Comparison => ({
-    audio_seconds: 3.4, order: 'sequential', retries: 0, hint: 'h', pricing: { source: 's', as_of: '2026-12-12' }, rows,
+    audio_seconds: 3.4, audio_bytes: 108800, order: 'sequential', retries: 0, hint: 'h', pricing: { source: 's', as_of: '2026-12-12' }, rows,
   })
   let plan: SpikePlan = { vad: true, compare: false, reference: null }
   let exported: Trial[] = []
@@ -553,6 +554,12 @@ describe('mic spike controller', () => {
     const line = JSON.parse(exportTrials(exported))
     expect(line.rows[1].text).toBe('明日の東京の元気は')
     expect(line.pricing.as_of).toBe('2026-12-12')
+    // enough to reproduce the scores and the cost: rules, list price, metered usage, exact audio length
+    expect(line.scoring.version).toBe('cer-1')
+    expect(line.scoring.lenient_variants.length).toBeGreaterThan(5)
+    expect(line.app_version).toMatch(/^\d+\.\d+\.\d+$/)
+    expect(line.audio_bytes).toBe(108800)
+    expect(line.rows[0]).toMatchObject({ usd_per_minute: 0.000513, usage: { neurons: 3.5 } })
     expect(describeTrial(t)).toContain('No.2「明日の東京の天気は？」')
   })
 

@@ -5,6 +5,8 @@
  * - strict: after normalising width, case, punctuation and whitespace only.
  * - lenient: additionally treats a fixed list of spelling variants as equal (e.g. "イーブン" and "Even").
  *   The list was fixed before any result was seen and is exported with every trial; it is not tuned afterwards.
+ *   It only maps one spelling of the same word to another. It does not forgive added or dropped words, so a
+ *   polite ending the speaker did not say ("教えてください" for "教えて") counts as an error in both scores.
  * Kanji readings are never converted: that would hide real homophone errors.
  * The raw texts are always exported, so either score can be recomputed later.
  */
@@ -24,8 +26,10 @@ export const LENIENT_VARIANTS: ReadonlyArray<readonly [string, string]> = [
   ['十二月二十四日', '12月24日'],
   ['十九時半', '19時半'],
   ['三人', '3人'],
-  ['ください', 'て'], // "教えてください" vs "教えて": politeness, not a recognition error
 ]
+
+/** Identifies the scoring rules; exported with every trial so old results can be told apart after a change. */
+export const SCORING_VERSION = 'cer-1'
 
 /** Width and case folded, punctuation and whitespace removed. Long vowel marks and "%" (it carries meaning) are kept. */
 export function normalizeStrict(text: string): string {
@@ -38,8 +42,7 @@ export function normalizeStrict(text: string): string {
 export function normalizeLenient(text: string): string {
   let out = normalizeStrict(text)
   for (const [variant, canonical] of LENIENT_VARIANTS) out = out.split(normalizeStrict(variant)).join(canonical)
-  // "〜てて" can appear after the politeness rule ("教えてください" -> "教えてて"); fold it back.
-  return out.replace(/てて$/u, 'て')
+  return out
 }
 
 /** Levenshtein distance over Unicode code points. */

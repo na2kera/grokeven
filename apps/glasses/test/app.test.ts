@@ -278,7 +278,7 @@ describe('glasses app', () => {
 
 const UP = 1, DOWN = 2
 /** Like flush(), but also lets the confirm screen decide a tap (it waits to rule out a double tap). */
-const settle = async () => { await vi.advanceTimersByTimeAsync(400); await flush() }
+const settle = async () => { await vi.advanceTimersByTimeAsync(900); await flush() }
 const headerShown = () => (sdk.rebuild.mock.calls.at(-1) as any)[0].p.textObject[1].content as string
 function deferred<T>() {
   let resolve!: (v: T) => void
@@ -977,5 +977,71 @@ describe('push-to-talk', () => {
     expect(diag).toContain('hold[リング]@idle')
     expect(diag).toMatch(/release\[リング\]@recording\(\+\d+ms\)/)
     expect(diag).toContain('開始: 長押し[リング]')
+  })
+
+  it('a long press that the host reports 600 ms after its CLICK still re-records instead of sending', async () => {
+    await bootVoice('送らない')
+    handleInput(HOLD, RING)
+    await settle()
+    handleInput(RELEASE, RING)
+    await settle()
+    expect(getScreen().kind).toBe('confirm')
+    handleInput(CLICK, RING) // reported at finger-down
+    await vi.advanceTimersByTimeAsync(600)
+    expect(relay.createRequest).not.toHaveBeenCalled()
+    handleInput(HOLD, RING) // reported once the press is long enough
+    await settle()
+    expect(relay.createRequest).not.toHaveBeenCalled()
+    expect(getScreen().kind).toBe('recording')
+  })
+
+  it('ignores a long press while a decided send is being stored', async () => {
+    await bootVoice('送ると決めた質問')
+    relay.createRequest.mockResolvedValue(req({ status: 'completed', answer: 'ok' }))
+    handleInput(CLICK)
+    await settle()
+    handleInput(CLICK)
+    await settle()
+    // hold the storage write open: the screen is still "confirm" while the send is in progress
+    const store = deferred<boolean>()
+    const original = bridge.setLocalStorage
+    bridge.setLocalStorage = () => store.promise
+    try {
+      handleInput(CLICK)
+      await vi.advanceTimersByTimeAsync(900)
+      handleInput(HOLD, RING)
+      await flush()
+      expect(recorder.startRecording).toHaveBeenCalledTimes(1)
+    } finally {
+      bridge.setLocalStorage = original
+      store.resolve(true)
+    }
+    await settle()
+    expect(relay.createRequest).toHaveBeenCalledTimes(1)
+    expect(recorder.startRecording).toHaveBeenCalledTimes(1)
+  })
+
+  it('remembers a release that arrives while the recording screen is still being drawn after an answer', async () => {
+    await bootVoice('一つ目')
+    relay.createRequest.mockResolvedValue(req({ status: 'completed', answer: '答え' }))
+    handleInput(CLICK)
+    await settle()
+    handleInput(CLICK)
+    await settle()
+    handleInput(CLICK)
+    await settle()
+    expect(getScreen().kind).toBe('answer')
+    recorder.startRecording.mockClear()
+    recorder.stopRecording.mockClear()
+    const draw = deferred<boolean>()
+    sdk.rebuild.mockImplementationOnce(() => draw.promise)
+    handleInput(HOLD, RING)
+    await flush()
+    handleInput(RELEASE, RING) // the mic has not even been asked to open yet
+    expect(recorder.startRecording).not.toHaveBeenCalled()
+    draw.resolve(true)
+    await settle()
+    expect(recorder.startRecording).toHaveBeenCalledTimes(1)
+    expect(recorder.stopRecording).toHaveBeenCalledTimes(1)
   })
 })

@@ -38,10 +38,15 @@ describe('scoreTranscript', () => {
     expect(s.lenient.errors).toBeGreaterThan(0)
   })
 
-  it('treats a polite ending as equal only in lenient mode', () => {
+  it('counts an added polite ending as an error in both modes', () => {
     const s = scoreTranscript('今日の予定を教えて', '今日の予定を教えてください。')!
     expect(s.strict.errors).toBe(4)
-    expect(s.lenient.errors).toBe(0)
+    expect(s.lenient.errors).toBe(4)
+  })
+
+  it('never forgives a dropped character', () => {
+    expect(scoreTranscript('ゴミを捨てて', 'ゴミを捨て')!.lenient.errors).toBe(1)
+    expect(scoreTranscript('教えてと伝えて', '教えてくださいと伝えて')!.lenient.errors).toBe(4)
   })
 
   it('reports more than 100% when the transcript is much longer, and 100% for an empty one', () => {

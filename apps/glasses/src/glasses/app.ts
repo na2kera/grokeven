@@ -74,8 +74,14 @@ let voice: VoiceAttempt | null = null
 let micStuckOpen = false
 /** A tap on the confirm screen waiting to see whether it is the first half of a double tap. */
 let confirmTap: ReturnType<typeof setTimeout> | null = null
-/** If the host reports CLICK before DOUBLE_CLICK, "discard" must not send first. Unverified on the device. */
-const CONFIRM_TAP_DELAY_MS = 350
+/**
+ * A tap on the confirm screen is acted on only after this long without a double tap or a long press.
+ * Some hosts report CLICK as soon as the finger goes down, and DOUBLE_CLICK or LONG_PRESS only later; sending on
+ * that first CLICK would send a question the user was about to discard or re-record. 800 ms is meant to cover a
+ * typical long-press threshold. The order and timing on the real device are still unverified: the event log
+ * shows the gaps, and this value is to be tuned (or removed) from them.
+ */
+const CONFIRM_TAP_DELAY_MS = 800
 
 // ---------- diagnostics (mirrored on the phone screen, so one screenshot explains a device test) ----------
 

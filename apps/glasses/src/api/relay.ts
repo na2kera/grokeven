@@ -142,13 +142,20 @@ export interface ComparisonRow {
   /** null when that model failed */
   text: string | null
   elapsed_ms: number
-  /** audio length x list price, not the billed amount */
+  /** list price per audio minute used for `usd` */
+  usd_per_minute: number
+  /** audio length x list price: an estimate, not the billed amount */
   usd: number
   error: string | null
+  /** top-level key names of the model response */
+  keys: string[] | null
+  /** the usage numbers the model reported (e.g. neurons), when it reports any */
+  usage: Record<string, number> | null
 }
 
 export interface Comparison {
   audio_seconds: number
+  audio_bytes: number
   order: string
   retries: number
   hint: string
