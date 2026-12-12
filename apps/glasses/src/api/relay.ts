@@ -82,20 +82,22 @@ export interface Transcription {
 }
 
 const TRANSCRIBE_TIMEOUT_MS = 40000
+/** Five model calls one after another; each has a 30 s deadline on the relay, but they normally take 1-3 s. */
+const COMPARE_TIMEOUT_MS = 100000
 
-/** Sends raw PCM (16 kHz s16le mono; the format is fixed server-side). Nothing is stored on the relay. */
-export async function transcribe(pcm: Uint8Array, opts: { vad: boolean; signal?: AbortSignal }): Promise<Transcription> {
+/** POSTs raw PCM (16 kHz s16le mono; the format is fixed server-side) and returns the parsed JSON body. */
+async function postAudio(path: string, pcm: Uint8Array, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
   const { baseUrl, deviceToken } = getSettings()
   const controller = new AbortController()
   const abort = () => controller.abort()
   // The timer covers the response body too: headers arriving must not disarm it.
-  const timer = setTimeout(abort, TRANSCRIBE_TIMEOUT_MS)
-  if (opts.signal?.aborted) abort()
-  opts.signal?.addEventListener('abort', abort, { once: true })
+  const timer = setTimeout(abort, timeoutMs)
+  if (signal?.aborted) abort()
+  signal?.addEventListener('abort', abort, { once: true })
   try {
     let res: Response
     try {
-      res = await fetch(`${baseUrl}/v1/transcriptions?vad=${opts.vad ? '1' : '0'}`, {
+      res = await fetch(`${baseUrl}${path}`, {
         method: 'POST',
         headers: { authorization: `Bearer ${deviceToken}`, 'content-type': 'application/octet-stream' },
         // Copy into a plain ArrayBuffer so the body is exactly these bytes.
@@ -117,12 +119,48 @@ export async function transcribe(pcm: Uint8Array, opts: { vad: boolean; signal?:
       const code = (body as { error?: { code?: string } } | null)?.error?.code ?? ''
       throw new RelayError(`server error ${res.status}${code ? ` ${code}` : ''}`, 'server', res.status)
     }
-    if (!body || typeof (body as Transcription).text !== 'string') throw new RelayError('server error: invalid response', 'server', res.status)
-    return body as Transcription
+    if (!body || typeof body !== 'object') throw new RelayError('server error: invalid response', 'server', res.status)
+    return body
   } finally {
     clearTimeout(timer)
-    opts.signal?.removeEventListener('abort', abort)
+    signal?.removeEventListener('abort', abort)
   }
+}
+
+/** Speech-to-text for a question. Nothing is stored on the relay. */
+export async function transcribe(pcm: Uint8Array, opts: { vad: boolean; signal?: AbortSignal }): Promise<Transcription> {
+  const body = await postAudio(`/v1/transcriptions?vad=${opts.vad ? '1' : '0'}`, pcm, TRANSCRIBE_TIMEOUT_MS, opts.signal)
+  if (typeof (body as Transcription).text !== 'string') throw new RelayError('server error: invalid response', 'server')
+  return body as Transcription
+}
+
+export interface ComparisonRow {
+  id: string
+  label: string
+  model: string
+  note: string | null
+  /** null when that model failed */
+  text: string | null
+  elapsed_ms: number
+  /** audio length x list price, not the billed amount */
+  usd: number
+  error: string | null
+}
+
+export interface Comparison {
+  audio_seconds: number
+  order: string
+  retries: number
+  hint: string
+  pricing: { source: string; as_of: string }
+  rows: ComparisonRow[]
+}
+
+/** Experiment: the same recording through several model configurations. Nothing is stored on the relay. */
+export async function compareTranscriptions(pcm: Uint8Array, opts: { signal?: AbortSignal } = {}): Promise<Comparison> {
+  const body = await postAudio('/v1/transcriptions/compare', pcm, COMPARE_TIMEOUT_MS, opts.signal)
+  if (!Array.isArray((body as Comparison).rows)) throw new RelayError('server error: invalid response', 'server')
+  return body as Comparison
 }
 
 export function whoami() {

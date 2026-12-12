@@ -49,13 +49,22 @@ const listeners = new Set<(s: Screen) => void>()
 const VOICE_OWNER = 'glasses'
 /** Relay limit for a question (apps/relay MAX_TEXT_LENGTH). */
 const MAX_QUESTION_LENGTH = 2000
+/** 0.3 s of audio: the relay rejects anything shorter (apps/relay MIN_PCM_BYTES). */
+const MIN_QUESTION_BYTES = 9600
 
 interface VoiceAttempt {
   gen: number
   phase: 'starting' | 'recording' | 'finishing'
-  /** A stop (tap, 30 s cap, deadline) that arrived while the mic was still opening. */
+  /** A stop (tap, release, 30 s cap, deadline) that arrived while the mic was still opening. */
   pendingStop: boolean
   abort: AbortController | null
+  /** Push-to-talk: started by a long press, or adopted by one; only then does a release stop it. */
+  hold: boolean
+  /** Which input surface is being held (EventSourceType), when the host says. */
+  holdSource: number | null
+  /** For diagnostics: when the user asked to record, and when the mic was asked to open. */
+  requestedAt: number
+  openAskedAt: number | null
 }
 let voice: VoiceAttempt | null = null
 /**
@@ -70,7 +79,9 @@ const CONFIRM_TAP_DELAY_MS = 350
 
 // ---------- diagnostics (mirrored on the phone screen, so one screenshot explains a device test) ----------
 
-const DIAG_EVENTS = 8
+// Long enough that a whole test session (hold, release, taps, a final double tap) stays on one screenshot.
+const DIAG_EVENTS = 24
+const SOURCE_NAME: Record<number, string> = { 1: '右', 2: 'リング', 3: '左' }
 let inputLog: string[] = []
 let lastVoiceReport = ''
 const diagListeners = new Set<(text: string) => void>()
@@ -97,7 +108,9 @@ export function onDiagnostics(fn: (text: string) => void): () => void {
 let lastLoggedAt = 0
 export function logEvent(label: string): void {
   const now = Date.now()
-  const gap = lastLoggedAt ? `+${((now - lastLoggedAt) / 1000).toFixed(1)}s` : ''
+  // Gaps between RECEIVED events, in ms. The physical press itself is not reported, so this is not "press to event".
+  const ms = now - lastLoggedAt
+  const gap = lastLoggedAt ? (ms < 10000 ? `+${ms}ms` : `+${(ms / 1000).toFixed(0)}s`) : ''
   lastLoggedAt = now
   inputLog = [...inputLog, gap ? `${label}(${gap})` : label].slice(-DIAG_EVENTS)
   emitDiagnostics()
@@ -294,12 +307,20 @@ async function renderLoop(): Promise<void> {
 
 const CLOSE_WARNING = '⚠ マイクを閉じられませんでした\nアプリを開き直してください'
 
-/** Idle (or "record again" on the confirm screen) -> recording. */
-async function startVoice(): Promise<void> {
-  if (disposed || voice || !isConfigured()) return
+/**
+ * Idle (or "record again" on the confirm screen) -> recording.
+ * `hold`: started by a long press, so releasing it stops the recording (a tap still stops it too).
+ */
+async function startVoice(hold: { source: number | null } | null = null): Promise<void> {
+  // busy: a send has been decided on the confirm screen and is being stored; do not start over under it.
+  if (disposed || busy || voice || !isConfigured()) return
   if (screen.kind !== 'idle' && screen.kind !== 'confirm') return
+  clearConfirmTap()
   const gen = ++generation
-  const attempt: VoiceAttempt = { gen, phase: 'starting', pendingStop: false, abort: null }
+  const attempt: VoiceAttempt = {
+    gen, phase: 'starting', pendingStop: false, abort: null,
+    hold: hold !== null, holdSource: hold?.source ?? null, requestedAt: Date.now(), openAskedAt: null,
+  }
   voice = attempt
   setScreen({ kind: 'recording', startedAt: Date.now() })
   // Draw "recording" before the mic opens, so the display is not rewritten while audio is streaming.
@@ -313,6 +334,7 @@ async function startVoice(): Promise<void> {
     return
   }
   try {
+    attempt.openAskedAt = Date.now()
     await startRecording(reason => onVoiceLimit(attempt, reason), VOICE_OWNER)
     // The recorder closes a leftover mic before it opens, so a successful start clears the warning.
     micStuckOpen = false
@@ -335,7 +357,28 @@ function onVoiceLimit(attempt: VoiceAttempt, _reason: LimitReason): void {
   requestVoiceStop()
 }
 
-/** Tap, 30 s cap or deadline. While the mic is still opening the stop is remembered, never dropped. */
+/**
+ * A long press reported while a recording is starting or running: from now on, releasing stops it.
+ * This also covers a host that reports CLICK first (the click started a tap recording) and LONG_PRESS after.
+ * Idempotent: a host may repeat LONG_PRESS while the finger is down. A recording already asked to stop is left alone.
+ */
+function adoptHold(source: number | null): void {
+  const attempt = voice
+  if (!attempt || attempt.pendingStop || (attempt.phase !== 'starting' && attempt.phase !== 'recording')) return
+  if (attempt.hold) return
+  attempt.hold = true
+  attempt.holdSource = source
+}
+
+/** The finger was lifted. Only ends a recording that a long press started or adopted, from the same surface. */
+function releaseHold(source: number | null): void {
+  const attempt = voice
+  if (!attempt || !attempt.hold) return
+  if (attempt.holdSource !== null && source !== null && attempt.holdSource !== source) return
+  requestVoiceStop()
+}
+
+/** Tap, release, 30 s cap or deadline. While the mic is still opening the stop is remembered, never dropped. */
 function requestVoiceStop(): void {
   const attempt = voice
   if (!attempt) return
@@ -371,9 +414,20 @@ async function finishVoice(attempt: VoiceAttempt): Promise<void> {
     : '⚠ マイクを閉じられませんでした（音声が届き続けています）'
   const header = `${formatStats(rec.stats)}\n${rec.limit ? `自動停止: ${rec.limit}\n` : ''}${closeNote}`
   const warn = rec.micClose === 'streaming' ? `\n${CLOSE_WARNING}` : ''
+  const how = attempt.hold ? `長押し${attempt.holdSource ? `[${SOURCE_NAME[attempt.holdSource] ?? attempt.holdSource}]` : ''}` : 'タップ'
+  const lead =
+    attempt.openAskedAt !== null && rec.stats.firstFrameDelayMs !== null
+      ? `\n開始: ${how} / 操作の受信から最初の音声まで ${attempt.openAskedAt - attempt.requestedAt + rec.stats.firstFrameDelayMs} ms（うち画面表示 ${attempt.openAskedAt - attempt.requestedAt} ms）`
+      : `\n開始: ${how}`
   if (rec.pcm.length === 0) {
-    reportVoice(header)
+    reportVoice(header + lead)
     backToIdle(`音声が届きませんでした${warn}`)
+    return
+  }
+  // Judged by the audio that arrived, not by the clock: frames can already flow while the mic is opening.
+  if (rec.pcm.length < MIN_QUESTION_BYTES) {
+    reportVoice(`${header}${lead}\n短すぎるため送らず`)
+    backToIdle(`短すぎました\n${attempt.hold ? '押している間に話してください' : 'もう一度話してください'}${warn}`)
     return
   }
 
@@ -383,10 +437,10 @@ async function finishVoice(attempt: VoiceAttempt): Promise<void> {
     const t = await transcribe(rec.pcm, { vad: true, signal: attempt.abort.signal })
     if (stale(gen) || voice !== attempt) return
     text = t.text.trim()
-    reportVoice(`${header}\n文字起こし: ${text === '' ? '（空）' : `${text.length} 文字`} / 停止から ${((Date.now() - stoppedAt) / 1000).toFixed(1)} 秒（うちモデル ${(t.elapsed_ms / 1000).toFixed(1)} 秒）`)
+    reportVoice(`${header}${lead}\n文字起こし: ${text === '' ? '（空）' : `${text.length} 文字`} / 停止から ${((Date.now() - stoppedAt) / 1000).toFixed(1)} 秒（うちモデル ${(t.elapsed_ms / 1000).toFixed(1)} 秒）`)
   } catch (e) {
     if (stale(gen) || voice !== attempt) return
-    reportVoice(`${header}\n文字起こし失敗: ${(e as Error).message}`)
+    reportVoice(`${header}${lead}\n文字起こし失敗: ${(e as Error).message}`)
     // Not the retryable error screen: its tap means "re-send a request", and there is no request yet.
     const reason =
       e instanceof RelayError && e.code === 'unauthorized' ? '認証に失敗しました\nスマホ側で端末トークンを確認してください'
@@ -624,39 +678,49 @@ function toInput(eventType: OsEventTypeList): Input | null {
     case OsEventTypeList.DOUBLE_CLICK_EVENT: return 'double'
     case OsEventTypeList.SCROLL_TOP_EVENT: return 'up'
     case OsEventTypeList.SCROLL_BOTTOM_EVENT: return 'down'
+    case OsEventTypeList.LONG_PRESS_EVENT: return 'hold'
+    case OsEventTypeList.LONG_PRESS_RELEASE_EVENT: return 'release'
     default: return null
   }
 }
 
-export function handleInput(eventType: OsEventTypeList): void {
+export function handleInput(eventType: OsEventTypeList, source: number | null = null): void {
   if (disposed) return
   const input = toInput(eventType)
   if (!input) return
-  logEvent(`${input}@${screen.kind}`)
+  logEvent(`${input}${source !== null ? `[${SOURCE_NAME[source] ?? source}]` : ''}@${screen.kind}`)
   switch (screen.kind) {
     case 'unconfigured':
       if (input === 'double') void bridge?.shutDownPageContainer(1)
       break
     case 'idle':
-      if (input === 'click') {
+      if (input === 'click' || input === 'hold') {
         // Voice mode: an earlier create that never answered is finished first, exactly as on reopen.
-        if (voiceMode() && !(getPending() && !getPending()!.requestId)) void startVoice()
-        else void sendQuestion()
+        const resumable = getPending() && !getPending()!.requestId
+        if (voiceMode() && !resumable) void startVoice(input === 'hold' ? { source } : null)
+        else if (input === 'click') void sendQuestion()
       } else if (input === 'double') void bridge?.shutDownPageContainer(1)
       break
     case 'recording':
       if (input === 'click') requestVoiceStop()
       else if (input === 'double') cancelVoice('録音をやめました')
+      else if (input === 'hold') adoptHold(source)
+      else if (input === 'release') releaseHold(source)
       break
     case 'transcribing':
       if (input === 'double') cancelVoice('音声入力をやめました')
       break
     case 'confirm':
       if (busy) break
+      // Every input is named: nothing reaches "send" by falling through.
       if (input === 'double') cancelVoice('送信をやめました')
-      else if (confirmTap !== null) break // a tap is being decided; ignore everything but the double tap
+      // A long press always means "record again", whatever is selected; it also withdraws a tap being decided
+      // (a host may report CLICK first and LONG_PRESS after).
+      else if (input === 'hold') void startVoice({ source })
+      else if (input === 'release') break
+      else if (confirmTap !== null) break // a tap is being decided; ignore everything but the above
       else if (input === 'up' || input === 'down') setScreen({ ...screen, choice: toggleChoice(screen.choice) })
-      else scheduleConfirmDecision()
+      else if (input === 'click') scheduleConfirmDecision()
       break
     case 'sending':
       break
@@ -671,8 +735,15 @@ export function handleInput(eventType: OsEventTypeList): void {
         generation++
         void setPending(null)
         setScreen({ kind: 'idle' })
+      } else if (input === 'hold' && voiceMode()) {
+        // Push-to-talk straight from an answer: the same as "new question", then record. (If the host reports
+        // CLICK first, that click has already gone to idle and this hold arrives there: same result.)
+        generation++
+        void setPending(null)
+        setScreen({ kind: 'idle' })
+        void startVoice({ source })
       } else if (input === 'double') void bridge?.shutDownPageContainer(1)
-      else setScreen(turnPage(screen, input))
+      else if (input === 'up' || input === 'down') setScreen(turnPage(screen, input))
       break
     case 'error':
       if (busy) break

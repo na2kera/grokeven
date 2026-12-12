@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createMicSpike, type SpikeView } from '../src/audio/spike.ts'
+import { createMicSpike, describeTrial, exportTrials, type SpikePlan, type SpikeView, type Trial } from '../src/audio/spike.ts'
+import type { Comparison, ComparisonRow } from '../src/api/relay.ts'
 import type { Recording } from '../src/audio/recorder.ts'
 import { computeStats, concat, formatStats, levels, toBytes, MAX_RECORDING_BYTES } from '../src/audio/stats.ts'
 
@@ -333,7 +334,18 @@ describe('mic spike controller', () => {
   })
   const transcript = (text: string) => ({ text, audio_seconds: 0.1, elapsed_ms: 1000, model: 'm', vad: true })
 
+  const row = (id: string, text: string | null, over: Partial<ComparisonRow> = {}): ComparisonRow => ({
+    id, label: id, model: `m/${id}`, note: null, text, elapsed_ms: 900, usd: 0.00004, error: text === null ? 'Error 3040' : null, ...over,
+  })
+  const comparison = (rows = [row('turbo-vad', '明日の東京の天気は?'), row('nova-3', '明日の東京の元気は'), row('whisper', null)]): Comparison => ({
+    audio_seconds: 3.4, order: 'sequential', retries: 0, hint: 'h', pricing: { source: 's', as_of: '2026-12-12' }, rows,
+  })
+  let plan: SpikePlan = { vad: true, compare: false, reference: null }
+  let exported: Trial[] = []
+
   function setup() {
+    plan = { vad: true, compare: false, reference: null }
+    exported = []
     const views: SpikeView[] = []
     let onLimit: ((r: 'cap' | 'deadline') => void) | null = null
     const deps = {
@@ -341,8 +353,10 @@ describe('mic spike controller', () => {
       stopRecording: vi.fn(async (): Promise<Recording | null> => recording()),
       recordedSeconds: () => ({ seconds: 1, events: 10 }),
       transcribe: vi.fn(async (_pcm: Uint8Array, _o: { vad: boolean; signal?: AbortSignal }) => transcript('こんにちは')),
-      getVad: () => true,
+      compare: vi.fn(async (_pcm: Uint8Array, _o: { signal?: AbortSignal }): Promise<Comparison> => comparison()),
+      getPlan: (): SpikePlan => plan,
       render: (v: SpikeView) => void views.push({ ...v }),
+      onTrials: (t: Trial[]) => void (exported = t),
     }
     const spike = createMicSpike(deps)
     return { spike, deps, views, last: () => views[views.length - 1], limit: (r: 'cap' | 'deadline') => onLimit!(r) }
@@ -512,5 +526,63 @@ describe('mic spike controller', () => {
     await tick()
     expect(views.length).toBe(before)
     expect(deps.stopRecording).not.toHaveBeenCalled()
+  })
+
+  it('in comparison mode scores every model against the sentence fixed when recording started', async () => {
+    const { spike, deps, last } = setup()
+    plan = { vad: true, compare: true, reference: { no: 2, kind: '短い質問', text: '明日の東京の天気は？' } }
+    spike.toggle()
+    await tick()
+    // changing the form while recording must not change what this recording is judged against
+    plan = { vad: true, compare: false, reference: { no: 1, kind: '短い質問', text: '今日の予定を教えて' } }
+    spike.toggle()
+    await tick()
+    expect(deps.compare).toHaveBeenCalledTimes(1)
+    expect(deps.transcribe).not.toHaveBeenCalled()
+    expect(exported.length).toBe(1)
+    const t = exported[0]
+    expect(t.reference?.no).toBe(2)
+    expect(t.rows[0]).toMatchObject({ id: 'turbo-vad', strict: { errors: 0 }, lenient: { errors: 0 } })
+    expect(t.rows[1].strict).toMatchObject({ errors: 1, length: 9 })
+    expect(t.rows[2]).toMatchObject({ text: null, strict: null, lenient: null })
+    expect(t.capture).toMatchObject({ events: 1, mic_close: 'host' })
+    expect(last().phase).toBe('idle')
+    expect(last().text).toContain('誤り率 0.0%')
+    expect(last().text).toContain('失敗: Error 3040')
+    // the export carries the raw transcripts, so scores can be recomputed elsewhere
+    const line = JSON.parse(exportTrials(exported))
+    expect(line.rows[1].text).toBe('明日の東京の元気は')
+    expect(line.pricing.as_of).toBe('2026-12-12')
+    expect(describeTrial(t)).toContain('No.2「明日の東京の天気は？」')
+  })
+
+  it('numbers the runs, has no score for silence or free speech, and can clear the results', async () => {
+    const { spike, deps } = setup()
+    const run = async () => { spike.toggle(); await tick(); spike.toggle(); await tick() }
+    plan = { vad: true, compare: true, reference: { no: 12, kind: '無音', text: '' } }
+    deps.compare.mockResolvedValueOnce(comparison([row('turbo', 'ご視聴ありがとうございました'), row('turbo-vad', '')]))
+    await run()
+    plan = { vad: true, compare: true, reference: null }
+    await run()
+    expect(exported.map(t => t.trial)).toEqual([1, 2])
+    expect(exported[0].rows.every(r => r.strict === null)).toBe(true)
+    expect(describeTrial(exported[0])).toContain('No.12（無音）')
+    expect(describeTrial(exported[1])).toContain('正解文なし')
+    expect(exportTrials(exported).split('\n').length).toBe(2)
+    spike.clearTrials()
+    expect(exported).toEqual([])
+  })
+
+  it('shows a failed comparison and records no trial', async () => {
+    const { spike, deps, last } = setup()
+    plan = { vad: true, compare: true, reference: null }
+    deps.compare.mockRejectedValueOnce(new Error('server error 429 rate_limited'))
+    spike.toggle()
+    await tick()
+    spike.toggle()
+    await tick()
+    expect(last().text).toContain('比較に失敗: server error 429 rate_limited')
+    expect(exported).toEqual([])
+    expect(last().phase).toBe('idle')
   })
 })

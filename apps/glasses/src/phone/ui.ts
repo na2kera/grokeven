@@ -1,6 +1,7 @@
-import { transcribe, whoami } from '../api/relay.ts'
+import { compareTranscriptions, transcribe, whoami } from '../api/relay.ts'
+import { TEST_SENTENCES } from '../audio/cer.ts'
 import { recordedSeconds, startRecording, stopRecording } from '../audio/recorder.ts'
-import { createMicSpike, type MicSpike, type SpikePhase } from '../audio/spike.ts'
+import { createMicSpike, exportTrials, type MicSpike, type SpikePhase } from '../audio/spike.ts'
 import { getSettings, saveSettings, DEFAULT_BASE_URL, DEFAULT_FIXED_TEXT } from '../store/settings.ts'
 import { beforeSettingsChange, onDiagnostics, onScreenChange, settingsChanged } from '../glasses/app.ts'
 import type { Screen } from '../glasses/state.ts'
@@ -37,7 +38,9 @@ export function mountPhoneUI(root: HTMLElement): void {
       button { cursor: pointer; border: none; border-radius: 4px; padding: 10px 14px; font-size: 14px;
         width: 100%; margin-top: 10px; }
       #btn-save { background: #7fb8ff; color: #111; font-weight: bold; }
-      #btn-test, #btn-mic { background: #2a4a6a; color: #7fb8ff; }
+      #btn-test, #btn-mic, #btn-copy, #btn-clear { background: #2a4a6a; color: #7fb8ff; }
+      #mic-export { font-family: ui-monospace, Menlo, monospace; font-size: 11px; margin-top: 8px; }
+      .row2 { display: flex; gap: 8px; }
       #btn-mic.recording { background: #6a2a2a; color: #ffb0b0; }
       #btn-mic:disabled { opacity: 0.5; }
       label.check { display: flex; align-items: center; gap: 8px; }
@@ -71,8 +74,17 @@ export function mountPhoneUI(root: HTMLElement): void {
     <div class="card">
       <div>マイク検証（Phase 3 実験）</div>
       <label class="check" for="mic-vad"><input id="mic-vad" type="checkbox" checked /> 無音を取り除いてから文字起こしする（VAD）</label>
+      <label class="check" for="mic-compare"><input id="mic-compare" type="checkbox" /> 5 つの設定で比較する（記事用の実験）</label>
+      <label for="mic-sentence">読む文（比較するときの正解）</label>
+      <select id="mic-sentence">
+        <option value="0">正解文なし（自由に話す）</option>
+        ${TEST_SENTENCES.map(t => `<option value="${t.no}">No.${t.no} ${escapeHtml(t.kind)}: ${t.text ? escapeHtml(t.text) : '何も話さない'}</option>`).join('')}
+      </select>
       <button id="btn-mic">録音開始（グラスのマイク）</button>
       <div class="status" id="mic-status"></div>
+      <label for="mic-export">比較の結果（<span id="mic-count">0</span> 件。全文を選択してコピーし、Claude に貼り付ける）</label>
+      <textarea id="mic-export" rows="4" readonly></textarea>
+      <div class="row2"><button id="btn-copy">結果をコピー</button><button id="btn-clear">結果を消す</button></div>
       <div class="note">グラスに向かって話し、もう一度押すと止まります。最長 30 秒。音声と認識結果はサーバーに保存されません。</div>
     </div>
   `
@@ -111,15 +123,29 @@ export function mountPhoneUI(root: HTMLElement): void {
     }
   })
 
-  mountMicSpike($<HTMLButtonElement>('#btn-mic'), $<HTMLInputElement>('#mic-vad'), $('#mic-status'))
+  mountMicSpike({
+    button: $<HTMLButtonElement>('#btn-mic'),
+    vad: $<HTMLInputElement>('#mic-vad'),
+    compare: $<HTMLInputElement>('#mic-compare'),
+    sentence: $<HTMLSelectElement>('#mic-sentence'),
+    out: $('#mic-status'),
+    exportBox: $<HTMLTextAreaElement>('#mic-export'),
+    count: $('#mic-count'),
+    copy: $<HTMLButtonElement>('#btn-copy'),
+    clear: $<HTMLButtonElement>('#btn-clear'),
+  })
 }
 
 /** Dev only (simulator has no way to click the phone UI): start, wait, stop, and mirror the result to the console. */
-export function runMicSpikeForDev(seconds: number): void {
+export function runMicSpikeForDev(seconds: number, compareSentence: number | null = null): void {
   if (!import.meta.env.DEV) return
   const button = document.querySelector<HTMLButtonElement>('#btn-mic')
   const out = document.querySelector<HTMLElement>('#mic-status')
   if (!button || !out) return
+  if (compareSentence !== null) {
+    document.querySelector<HTMLInputElement>('#mic-compare')!.checked = true
+    document.querySelector<HTMLSelectElement>('#mic-sentence')!.value = String(compareSentence)
+  }
   new MutationObserver(() => console.log(`[mic-spike] ${out.textContent}`)).observe(out, { childList: true, characterData: true, subtree: true })
   setTimeout(() => button.click(), 1500)
   setTimeout(() => button.click(), 1500 + seconds * 1000)
@@ -144,19 +170,57 @@ const BUTTON_LABEL: Record<SpikePhase, string> = {
   finishing: '文字起こし中…',
 }
 
-function mountMicSpike(button: HTMLButtonElement, vadEl: HTMLInputElement, out: HTMLElement): void {
-  micSpike = createMicSpike({
+interface MicSpikeElements {
+  button: HTMLButtonElement
+  vad: HTMLInputElement
+  compare: HTMLInputElement
+  sentence: HTMLSelectElement
+  out: HTMLElement
+  exportBox: HTMLTextAreaElement
+  count: HTMLElement
+  copy: HTMLButtonElement
+  clear: HTMLButtonElement
+}
+
+function mountMicSpike(el: MicSpikeElements): void {
+  const spike = createMicSpike({
     startRecording: onLimit => startRecording(onLimit, SPIKE_OWNER),
     stopRecording: () => stopRecording(SPIKE_OWNER),
     recordedSeconds: () => recordedSeconds(SPIKE_OWNER),
     transcribe,
-    getVad: () => vadEl.checked,
+    compare: compareTranscriptions,
+    getPlan: () => {
+      const no = Number(el.sentence.value)
+      return { vad: el.vad.checked, compare: el.compare.checked, reference: TEST_SENTENCES.find(t => t.no === no) ?? null }
+    },
     render: ({ phase, text }) => {
-      out.textContent = text
-      button.textContent = BUTTON_LABEL[phase]
-      button.disabled = phase === 'starting' || phase === 'finishing'
-      button.classList.toggle('recording', phase === 'recording')
+      el.out.textContent = text
+      el.button.textContent = BUTTON_LABEL[phase]
+      el.button.disabled = phase === 'starting' || phase === 'finishing'
+      el.button.classList.toggle('recording', phase === 'recording')
+    },
+    onTrials: trials => {
+      el.exportBox.value = exportTrials(trials)
+      el.count.textContent = String(trials.length)
     },
   })
-  button.addEventListener('click', () => micSpike?.toggle())
+  micSpike = spike
+  el.button.addEventListener('click', () => spike.toggle())
+  el.clear.addEventListener('click', () => spike.clearTrials())
+  // The clipboard API is untested in this WebView, so the text is always selected as well: a manual copy works.
+  el.copy.addEventListener('click', async () => {
+    el.exportBox.focus()
+    el.exportBox.select()
+    el.exportBox.setSelectionRange(0, el.exportBox.value.length)
+    const label = el.copy.textContent
+    try {
+      await navigator.clipboard.writeText(el.exportBox.value)
+      el.copy.textContent = 'コピーしました'
+    } catch {
+      el.copy.textContent = '選択しました。長押しでコピーしてください'
+    }
+    setTimeout(() => {
+      el.copy.textContent = label
+    }, 2500)
+  })
 }

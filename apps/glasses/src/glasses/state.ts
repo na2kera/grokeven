@@ -22,7 +22,8 @@ export type Screen =
   | { kind: 'error'; message: string; requestId: string | null; retryable: boolean; text?: string }
 
 export type AnswerScreen = Extract<Screen, { kind: 'answer' }>
-export type Input = 'click' | 'double' | 'up' | 'down'
+/** 'hold' / 'release': a long press started / ended (push-to-talk). */
+export type Input = 'click' | 'double' | 'up' | 'down' | 'hold' | 'release'
 
 export const WAIT_LIMIT_MS = 120_000
 export const POLL_FAST_MS = 2_000
@@ -67,10 +68,11 @@ export function idlePreview(fixedText: string): string[] {
 
 /** The idle screen in voice mode: what a tap does, plus why the last attempt produced nothing. */
 export function voiceIdleLines(notice?: string): string[] {
-  return fitOneBody(wrapText(`${notice ? `${notice}\n\n` : ''}タップして質問を話してください`))
+  return fitOneBody(wrapText(`${notice ? `${notice}\n\n` : ''}長押ししている間、またはタップして\n質問を話してください`))
 }
 
-export const RECORDING_MESSAGE = '録音中…\n話し終えたらタップ\n（最長30秒）'
+// One message for both ways of recording, so nothing is redrawn while audio is streaming.
+export const RECORDING_MESSAGE = '録音中… 話してください\n終わったら指を離す、またはタップ\n（最長30秒）'
 export const TRANSCRIBING_MESSAGE = '文字にしています…'
 
 /** Lines kept for the recognized text on the confirm screen; the rest of the body holds the choice. */
@@ -111,13 +113,13 @@ export function headerFor(screen: Screen): string {
 export function footerFor(screen: Screen, mode: InputMode = 'fixed'): string {
   switch (screen.kind) {
     case 'unconfigured': return '2回タップ: 終了'
-    case 'idle': return mode === 'voice' ? 'タップ: 録音   2回タップ: 終了' : 'タップ: 送信   2回タップ: 終了'
-    case 'recording': return 'タップ: 完了   2回タップ: やめる'
+    case 'idle': return mode === 'voice' ? '長押し/タップ: 録音   2回: 終了' : 'タップ: 送信   2回タップ: 終了'
+    case 'recording': return '離す/タップ: 完了   2回: やめる'
     case 'transcribing': return '2回タップ: やめる'
     case 'confirm': return 'スワイプ: 選択  タップ: 決定  2回: やめる'
     case 'sending': return ' '
     case 'waiting': return screen.timedOut ? 'タップ: 再確認   2回: 中断' : '2回タップ: 中断'
-    case 'answer': return 'スワイプ: ページ  タップ: 新規  2回: 終了'
+    case 'answer': return mode === 'voice' ? 'スワイプ:ページ 長押し/タップ:新規 2回:終了' : 'スワイプ: ページ  タップ: 新規  2回: 終了'
     case 'error': return screen.retryable ? 'タップ: 再試行   2回: 戻る' : '2回タップ: 戻る'
   }
 }

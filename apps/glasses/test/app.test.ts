@@ -30,7 +30,10 @@ const sdk = vi.hoisted(() => ({
   shutdown: vi.fn(async () => true),
 }))
 vi.mock('@evenrealities/even_hub_sdk', () => ({
-  OsEventTypeList: { CLICK_EVENT: 0, SCROLL_TOP_EVENT: 1, SCROLL_BOTTOM_EVENT: 2, DOUBLE_CLICK_EVENT: 3, FOREGROUND_ENTER_EVENT: 4 },
+  OsEventTypeList: {
+    CLICK_EVENT: 0, SCROLL_TOP_EVENT: 1, SCROLL_BOTTOM_EVENT: 2, DOUBLE_CLICK_EVENT: 3, FOREGROUND_ENTER_EVENT: 4,
+    FOREGROUND_EXIT_EVENT: 5, LONG_PRESS_EVENT: 9, LONG_PRESS_RELEASE_EVENT: 10,
+  },
   CreateStartUpPageContainer: class { constructor(public p: unknown) {} },
   RebuildPageContainer: class { constructor(public p: unknown) {} },
   TextContainerProperty: class { constructor(public p: unknown) { Object.assign(this, p) } },
@@ -56,7 +59,7 @@ async function loadModules() {
 }
 const dispose = () => app.dispose()
 const getScreen = () => app.getScreen()
-const handleInput = (e: number) => app.handleInput(e as any)
+const handleInput = (e: number, source: number | null = null) => app.handleInput(e as any, source)
 const initGlasses = (b: unknown) => app.initGlasses(b as any)
 const getPending = () => store.getPending()
 const initSettingsStore = (b: unknown) => store.initSettingsStore(b as any)
@@ -284,8 +287,9 @@ function deferred<T>() {
   return { promise, resolve, reject }
 }
 const recording = (over: Partial<Recording> = {}): Recording => {
-  const pcm = new Uint8Array(3200).fill(1)
-  return { pcm, stats: computeStats({ chunkSizes: [1600, 1600], arrivals: [50, 100], startedAt: 0, stoppedAt: 150, pcm }), limit: null, micClose: 'host', ...over }
+  // half a second: long enough to count as a question (the controller drops anything under 0.3 s)
+  const pcm = new Uint8Array(16000).fill(1)
+  return { pcm, stats: computeStats({ chunkSizes: Array(10).fill(1600), arrivals: Array.from({ length: 10 }, (_, i) => 50 * (i + 1)), startedAt: 0, stoppedAt: 550, pcm }), limit: null, micClose: 'host', ...over }
 }
 const heard = (text: string): Transcription => ({ text, audio_seconds: 1, elapsed_ms: 900, model: 'm', vad: true })
 
@@ -754,5 +758,224 @@ describe('voice input', () => {
     handleInput(CLICK)
     await settle()
     expect(recorder.startRecording).not.toHaveBeenCalled()
+  })
+})
+
+// ---------- push-to-talk ----------
+
+const HOLD = 9, RELEASE = 10
+const RING = 2, RIGHT = 1
+
+describe('push-to-talk', () => {
+  it('records while the ring is held and transcribes on release; nothing is sent before the confirm tap', async () => {
+    await bootVoice('長押しで話した質問')
+    handleInput(HOLD, RING)
+    await settle()
+    expect(getScreen().kind).toBe('recording')
+    expect(recorder.startRecording).toHaveBeenCalledTimes(1)
+    handleInput(RELEASE, RING)
+    await settle()
+    expect(recorder.stopRecording).toHaveBeenCalledTimes(1)
+    expect(getScreen()).toMatchObject({ kind: 'confirm', text: '長押しで話した質問' })
+    expect(relay.createRequest).not.toHaveBeenCalled()
+  })
+
+  it('remembers a release that arrives while the mic is still opening', async () => {
+    await bootVoice()
+    const open = deferred<void>()
+    recorder.startRecording.mockImplementationOnce(() => open.promise)
+    handleInput(HOLD, RING)
+    await settle()
+    handleInput(RELEASE, RING)
+    expect(recorder.stopRecording).not.toHaveBeenCalled()
+    open.resolve()
+    await settle()
+    expect(recorder.stopRecording).toHaveBeenCalledTimes(1)
+  })
+
+  it('a tap also ends a held recording (the release may be lost), and the late release changes nothing', async () => {
+    await bootVoice()
+    handleInput(HOLD, RING)
+    await settle()
+    handleInput(CLICK)
+    await settle()
+    expect(getScreen().kind).toBe('confirm')
+    handleInput(RELEASE, RING)
+    await settle()
+    expect(getScreen().kind).toBe('confirm')
+    expect(recorder.stopRecording).toHaveBeenCalledTimes(1)
+    expect(relay.createRequest).not.toHaveBeenCalled()
+  })
+
+  it('ignores repeated long-press reports while held', async () => {
+    await bootVoice()
+    handleInput(HOLD, RING)
+    await settle()
+    handleInput(HOLD, RING)
+    handleInput(HOLD, RING)
+    await settle()
+    expect(recorder.startRecording).toHaveBeenCalledTimes(1)
+    expect(getScreen().kind).toBe('recording')
+    expect(recorder.stopRecording).not.toHaveBeenCalled()
+  })
+
+  it('a release does not end a recording that was started by a tap', async () => {
+    await bootVoice()
+    handleInput(CLICK)
+    await settle()
+    handleInput(RELEASE, RING)
+    await settle()
+    expect(getScreen().kind).toBe('recording')
+    expect(recorder.stopRecording).not.toHaveBeenCalled()
+  })
+
+  it('adopts a tap recording when the host reports CLICK first and LONG_PRESS after, so the release still ends it', async () => {
+    await bootVoice()
+    handleInput(CLICK, RING)
+    await settle()
+    handleInput(HOLD, RING)
+    handleInput(RELEASE, RING)
+    await settle()
+    expect(recorder.startRecording).toHaveBeenCalledTimes(1)
+    expect(recorder.stopRecording).toHaveBeenCalledTimes(1)
+    expect(getScreen().kind).toBe('confirm')
+  })
+
+  it('does not adopt a recording that was already asked to stop', async () => {
+    await bootVoice()
+    const open = deferred<void>()
+    recorder.startRecording.mockImplementationOnce(() => open.promise)
+    handleInput(CLICK)
+    await settle()
+    handleInput(CLICK) // stop requested while opening
+    handleInput(HOLD, RING)
+    open.resolve()
+    await settle()
+    expect(recorder.stopRecording).toHaveBeenCalledTimes(1)
+    expect(recorder.startRecording).toHaveBeenCalledTimes(1)
+  })
+
+  it('only the surface being held can release it', async () => {
+    await bootVoice()
+    handleInput(HOLD, RING)
+    await settle()
+    handleInput(RELEASE, RIGHT)
+    await settle()
+    expect(getScreen().kind).toBe('recording')
+    handleInput(RELEASE, RING)
+    await settle()
+    expect(getScreen().kind).toBe('confirm')
+  })
+
+  it('a release with no source still ends a held recording', async () => {
+    await bootVoice()
+    handleInput(HOLD, RING)
+    await settle()
+    handleInput(RELEASE)
+    await settle()
+    expect(getScreen().kind).toBe('confirm')
+  })
+
+  it('returns to idle without calling the relay when the hold was too short to contain speech', async () => {
+    await bootVoice()
+    recorder.stopRecording.mockResolvedValueOnce(recording({ pcm: new Uint8Array(1600) }))
+    handleInput(HOLD, RING)
+    await settle()
+    handleInput(RELEASE, RING)
+    await settle()
+    expect(relay.transcribe).not.toHaveBeenCalled()
+    expect((getScreen() as { notice?: string }).notice).toContain('短すぎました')
+    expect((getScreen() as { notice?: string }).notice).toContain('押している間に話してください')
+  })
+
+  it('a long press on the confirm screen records again whatever is selected, and withdraws a tap being decided', async () => {
+    await bootVoice('一回目')
+    handleInput(HOLD, RING)
+    await settle()
+    handleInput(RELEASE, RING)
+    await settle()
+    expect(getScreen()).toMatchObject({ kind: 'confirm', choice: 'send' })
+    handleInput(CLICK, RING) // a host may report the press as CLICK first...
+    handleInput(HOLD, RING) // ...and as LONG_PRESS a moment later
+    await settle()
+    expect(relay.createRequest).not.toHaveBeenCalled()
+    expect(getScreen().kind).toBe('recording')
+    expect(recorder.startRecording).toHaveBeenCalledTimes(2)
+    relay.transcribe.mockResolvedValue(heard('二回目'))
+    handleInput(RELEASE, RING)
+    await settle()
+    expect(getScreen()).toMatchObject({ kind: 'confirm', text: '二回目' })
+  })
+
+  it('a stray release on the confirm screen neither sends nor discards', async () => {
+    await bootVoice()
+    handleInput(CLICK)
+    await settle()
+    handleInput(CLICK)
+    await settle()
+    handleInput(RELEASE, RING)
+    await settle()
+    expect(getScreen().kind).toBe('confirm')
+    expect(relay.createRequest).not.toHaveBeenCalled()
+  })
+
+  it('a long press on the answer screen starts the next question directly', async () => {
+    await bootVoice('一つ目')
+    relay.createRequest.mockResolvedValue(req({ status: 'completed', answer: '答え' }))
+    handleInput(HOLD, RING)
+    await settle()
+    handleInput(RELEASE, RING)
+    await settle()
+    handleInput(CLICK)
+    await settle()
+    expect(getScreen().kind).toBe('answer')
+    relay.transcribe.mockResolvedValue(heard('二つ目'))
+    handleInput(HOLD, RING)
+    await settle()
+    expect(getScreen().kind).toBe('recording')
+    expect(getPending()).toBeNull() // the answered request is forgotten, as with "new question"
+    handleInput(RELEASE, RING)
+    await settle()
+    expect(getScreen()).toMatchObject({ kind: 'confirm', text: '二つ目' })
+    expect(relay.createRequest).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores a long press where it has no meaning: waiting, fixed mode, and with a send to finish first', async () => {
+    await bootVoice()
+    relay.createRequest.mockResolvedValue(req())
+    relay.getRequest.mockResolvedValue(req())
+    handleInput(CLICK)
+    await settle()
+    handleInput(CLICK)
+    await settle()
+    handleInput(CLICK)
+    await settle()
+    expect(getScreen().kind).toBe('waiting')
+    handleInput(HOLD, RING)
+    handleInput(RELEASE, RING)
+    await settle()
+    expect(getScreen().kind).toBe('waiting')
+    expect(recorder.startRecording).toHaveBeenCalledTimes(1)
+
+    await boot('fixed')
+    recorder.startRecording.mockClear()
+    relay.createRequest.mockClear()
+    handleInput(HOLD, RING)
+    await settle()
+    expect(recorder.startRecording).not.toHaveBeenCalled()
+    expect(relay.createRequest).not.toHaveBeenCalled()
+  })
+
+  it('logs each input with its source and the gap since the previous event', async () => {
+    await bootVoice()
+    let diag = ''
+    app.onDiagnostics(t => { diag = t })
+    handleInput(HOLD, RING)
+    await settle()
+    handleInput(RELEASE, RING)
+    await settle()
+    expect(diag).toContain('hold[リング]@idle')
+    expect(diag).toMatch(/release\[リング\]@recording\(\+\d+ms\)/)
+    expect(diag).toContain('開始: 長押し[リング]')
   })
 })

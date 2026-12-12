@@ -10,9 +10,19 @@ function channelEventType(
 }
 
 export function resolveEventType(event: EvenHubEvent): OsEventTypeList | null {
-  return (
-    channelEventType(event.sysEvent) ??
-    channelEventType(event.textEvent) ??
-    channelEventType(event.listEvent)
-  )
+  return resolveEvent(event)?.type ?? null
+}
+
+/**
+ * The event type together with where the input came from (EventSourceType: 1 right temple, 2 ring, 3 left
+ * temple). The source is optional in the protocol, so it may be null.
+ */
+export function resolveEvent(event: EvenHubEvent): { type: OsEventTypeList; source: number | null } | null {
+  for (const channel of [event.sysEvent, event.textEvent, event.listEvent]) {
+    const type = channelEventType(channel)
+    if (type === null) continue
+    const raw = (channel as { eventSource?: unknown } | undefined)?.eventSource
+    return { type, source: typeof raw === 'number' && raw > 0 ? raw : null }
+  }
+  return null
 }
