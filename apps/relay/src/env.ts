@@ -1,5 +1,7 @@
 export interface Env {
   DB: D1Database;
+  /** Workers AI binding, used only by POST /v1/transcriptions. */
+  AI: Ai;
   BOT_ADAPTER: "manual" | "routine-webhook";
   OWNER_ID: string;
   RESULT_TOKEN_TTL_SECONDS: string;

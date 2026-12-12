@@ -8,6 +8,8 @@ export default defineConfig(async () => {
     plugins: [
       cloudflareTest({
         wrangler: { configPath: "./wrangler.jsonc" },
+        // The AI binding is remote-only. Tests inject a fake env.AI, so never open a remote session (no login, no charges).
+        remoteBindings: false,
         miniflare: {
           bindings: {
             DEVICE_TOKEN: "test-device-token",

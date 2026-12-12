@@ -13,6 +13,8 @@
       "migrations_dir": "migrations"
     }
   ],
+  // Workers AI (speech-to-text for POST /v1/transcriptions). Calls are billed in neurons even from `wrangler dev`.
+  "ai": { "binding": "AI" },
   // Local / verification defaults. "manual" returns the per-request result token to the caller so the
   // operator can hand it to the Bot. It must never be used on a deployed Worker.
   "vars": {
@@ -26,12 +28,13 @@
       "d1_databases": [
         { "binding": "DB", "database_name": "grokeven", "database_id": "2f82aa5d-64f5-4700-824d-d7ec0e7c34e4", "migrations_dir": "migrations" }
       ],
+      "ai": { "binding": "AI" },
       "vars": {
         "BOT_ADAPTER": "routine-webhook",
         "OWNER_ID": "owner-1",
         "RESULT_TOKEN_TTL_SECONDS": "1800",
-        // The Even Hub WebView origin is undocumented (docs/phase0-research.md); "*" is safe because auth is a
-        // bearer token (no cookies). Narrow to the real origin once GET /v1/whoami reports it from the device.
+        // The device WebView origin is http://127.0.0.1:<port> with a port chosen by the Even app (seen 2026-12-11),
+        // so it cannot be pinned. "*" is kept on purpose: auth is a bearer token, never cookies (docs/local-dev.md).
         "ALLOWED_ORIGINS": "*"
       }
     }

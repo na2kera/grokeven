@@ -2,6 +2,7 @@ import type { Env } from "./env";
 import { bearer, corsHeaders, error, json, readJson, withHeaders } from "./http";
 import { timingSafeEqual } from "./crypto";
 import { createBotAdapter, DispatchError } from "./bot/adapter";
+import { handleTranscription } from "./transcribe";
 import { abandon, createRequest, findById, markDispatched, markDispatchFailed, storeResult, toPublic } from "./requests";
 
 const MAX_TEXT_LENGTH = 2000;
@@ -18,11 +19,13 @@ export default {
 
     // Client (G2 app / PC) endpoints. Auth: device token. CORS for the WebView origin.
     const cors = corsHeaders(request, env.ALLOWED_ORIGINS);
-    if (path === "/v1/whoami" || path.startsWith("/v1/requests")) {
+    if (path === "/v1/whoami" || path === "/v1/transcriptions" || path.startsWith("/v1/requests")) {
       if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
       const unauthorized = requireDevice(request, env);
       if (unauthorized) return withHeaders(unauthorized, cors);
     }
+    // Speech-to-text for the G2 app. Device token required (above): the model call consumes the account's AI quota.
+    if (path === "/v1/transcriptions") return withHeaders(await handleTranscription(request, env), cors);
     // Diagnostic: lets the G2 app discover what Origin / User-Agent the WebView sends (no secrets involved).
     if (request.method === "GET" && path === "/v1/whoami") {
       return withHeaders(
