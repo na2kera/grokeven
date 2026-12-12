@@ -41,7 +41,7 @@
     }
   }
   // Secrets (set with `wrangler secret put --env production` or in .dev.vars):
-  //   DEVICE_TOKEN                 client auth for /v1/requests endpoints
+  //   DEVICE_TOKEN                 client auth for /v1/requests, /v1/transcriptions and /v1/whoami
   //   RESULT_URL                   public URL the Bot posts results to, e.g. https://grokeven.<acct>.workers.dev/v1/bot-results
   //   ROUTINE_WEBHOOK_URL          Grok Bot routine webhook endpoint (BOT_ADAPTER=routine-webhook)
   //   ROUTINE_WEBHOOK_SECRET       key issued with the routine webhook

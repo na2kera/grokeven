@@ -1,6 +1,6 @@
 export interface Env {
   DB: D1Database;
-  /** Workers AI binding, used only by POST /v1/transcriptions. */
+  /** Workers AI binding, used by POST /v1/transcriptions and POST /v1/transcriptions/compare. */
   AI: Ai;
   BOT_ADAPTER: "manual" | "routine-webhook";
   OWNER_ID: string;
