@@ -88,6 +88,7 @@ export async function createRequest(
   env: Env,
   ownerId: string,
   input: { conversationId: string; clientRequestId: string; text: string },
+  retried = false,
 ): Promise<CreateOutcome> {
   const now = new Date();
   const ttl = Number(env.RESULT_TOKEN_TTL_SECONDS || "1800");
@@ -133,8 +134,24 @@ export async function createRequest(
     if (!isUniqueViolation(e)) throw e;
     const existing = await findByClientRequestId(env, ownerId, input.clientRequestId);
     if (existing) return { kind: "existing", row: existing };
+    // The slot is taken. If it is held by a request whose result token has expired, no answer can ever be
+    // stored for it any more: close it and try once more, instead of blocking until someone abandons it by hand.
+    if (!retried && (await expireStale(env, ownerId)) > 0) return createRequest(env, ownerId, input, true);
     return { kind: "in_flight" };
   }
+}
+
+/** Marks open requests with an expired result token as failed ("expired"). Returns how many were closed. */
+export async function expireStale(env: Env, ownerId: string): Promise<number> {
+  const placeholders = ACTIVE_STATUSES.map(() => "?").join(",");
+  const nowIso = new Date().toISOString();
+  const res = await env.DB.prepare(
+    `UPDATE requests SET status = 'failed', error_code = 'expired', updated_at = ?
+     WHERE owner_id = ? AND result_received_at IS NULL AND result_token_expires_at <= ? AND status IN (${placeholders})`,
+  )
+    .bind(nowIso, ownerId, nowIso, ...ACTIVE_STATUSES)
+    .run();
+  return res.meta.changes;
 }
 
 function isUniqueViolation(e: unknown): boolean {
@@ -250,22 +267,23 @@ export async function storeProgress(
        AND status IN ('accepted', 'delivery_unknown')
        AND EXISTS (SELECT 1 FROM request_updates WHERE id = ?4)`,
   ).bind(nowIso, requestId, hash, updateId);
-  const [inserted] = await env.DB.batch([insert, markProcessing]);
+  // Read back in the SAME batch: the outcome is then judged from the state this post saw, not from whatever
+  // another post left a moment later (a repeat must not be reported as "limit" because a newer update landed).
+  const readRequest = env.DB.prepare("SELECT status, result_received_at, result_token_expires_at FROM requests WHERE id = ?1 AND result_token_hash = ?2").bind(requestId, hash);
+  const readLatest = env.DB.prepare(
+    `SELECT seq, message, partial_answer, (SELECT COUNT(*) FROM request_updates WHERE request_id = ?1) AS total
+     FROM request_updates WHERE request_id = ?1 ORDER BY seq DESC LIMIT 1`,
+  ).bind(requestId);
+  const [inserted, , reqResult, latestResult] = await env.DB.batch([insert, markProcessing, readRequest, readLatest]);
+  const req = (reqResult.results[0] ?? null) as Pick<RequestRow, "status" | "result_received_at" | "result_token_expires_at"> | null;
+  const last = (latestResult.results[0] ?? null) as { seq: number; message: string; partial_answer: string | null; total: number } | null;
 
-  if (inserted.meta.changes === 1) {
-    const row = await env.DB.prepare("SELECT seq FROM request_updates WHERE id = ?").bind(updateId).first<{ seq: number }>();
-    return { outcome: "stored", seq: row?.seq ?? null };
-  }
+  // Inside one batch nothing else can write in between, so after a successful insert the latest row is ours.
+  if (inserted.meta.changes === 1) return { outcome: "stored", seq: last?.seq ?? null };
   // Nothing was written: say why, in the same order the conditions are meant to be read.
-  const req = await env.DB.prepare("SELECT status, result_received_at, result_token_expires_at FROM requests WHERE id = ? AND result_token_hash = ?")
-    .bind(requestId, hash)
-    .first<Pick<RequestRow, "status" | "result_received_at" | "result_token_expires_at">>();
   if (!req || req.result_token_expires_at <= nowIso) return { outcome: "unauthorized", seq: null };
   if (req.result_received_at) return { outcome: "completed", seq: null };
   if (!["accepted", "processing", "delivery_unknown"].includes(req.status)) return { outcome: "not_active", seq: null };
-  const last = await env.DB.prepare("SELECT seq, message, partial_answer FROM request_updates WHERE request_id = ? ORDER BY seq DESC LIMIT 1")
-    .bind(requestId)
-    .first<{ seq: number; message: string; partial_answer: string | null }>();
   if (last && last.message === message && (partialAnswer === null || last.partial_answer === partialAnswer)) {
     return { outcome: "duplicate", seq: last.seq };
   }

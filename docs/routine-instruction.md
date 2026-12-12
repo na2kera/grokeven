@@ -32,6 +32,7 @@ result_url に 1 回だけ POST します。本文は {"request_id": "...", "ans
    本文: {"request_id": "...", "message": "ハッカソンマンに確認中", "partial_answer": "いま分かる範囲の答え"}
    - message は短い状況説明です（500 文字まで）。
    - partial_answer は省略できます。あとの途中経過で省略した場合、前に送った partial_answer は消えずに残ります。
+   - partial_answer は 20,000 文字までです。長い場合は要点に絞って送ってください。
    - 途中経過は何回送っても構いません（50 回まで）。同じ内容の再送は無視されます。
 2. 途中経過の POST が 200 で返ったことを確認してから、このチャットのオギコ本体に依頼を引き継ぎます。
    引き継ぐもの: text, request_id, result_url, progress_url, result_token。
@@ -47,7 +48,7 @@ result_url に 1 回だけ POST します。本文は {"request_id": "...", "ans
 - 送信先のホストが grokeven-production.na2kera.workers.dev のときだけ送ります。別のホストならトークンを送らず報告します。
 - 途中経過を result_url に送らないでください。result_url への POST は「最終回答」として確定します。
   どうしても result_url を使う場合は、本文に "status": "progress" を必ず入れてください。
-- result_token の有効期間は、依頼から 2 時間です。
+- result_token の有効期間は、依頼から 2 時間です。2 時間を過ぎた依頼には何も書き込めません（401）。
 - POST のたびに、HTTP ステータスと応答本文を短く報告してください（トークンの値は書かない）。
   応答の "kind" が "progress" なら途中経過として、"final" なら最終回答として受け付けられています。
 
@@ -56,6 +57,8 @@ result_url に 1 回だけ POST します。本文は {"request_id": "...", "ans
 - 409 result_already_stored: すでに最終回答が保存されている
 - 409 request_not_active: 利用者が中断した依頼
 - 400 invalid_status: status の値が "final" でも "progress" でもない
+- 400 message_too_long / partial_answer_too_long: 長すぎる。短くして送り直す（引き継ぎは、短くした途中経過が 200 で返ってから）
+- 409 too_many_updates: 途中経過が 50 回に達した。最終回答を送る
 ```
 
 確認の方法（Mac から）:

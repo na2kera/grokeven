@@ -203,11 +203,15 @@ async function handleBotPost(request: Request, env: Env, endpoint: "results" | "
   }
 }
 
-/** Where the Bot posts interim updates: the same place as the result URL, one path over. */
+/**
+ * Where the Bot posts interim updates: the result URL with its last segment swapped, so a path prefix and a
+ * query survive. A result URL that does not end in /bot-results gets no progress URL (better none than a wrong one).
+ */
 export function progressUrlFor(resultUrl: string): string {
   try {
     const u = new URL(resultUrl);
-    u.pathname = "/v1/bot-progress";
+    if (!/\/bot-results\/?$/.test(u.pathname)) return "";
+    u.pathname = u.pathname.replace(/\/bot-results\/?$/, "/bot-progress");
     return u.toString();
   } catch {
     return "";

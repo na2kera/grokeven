@@ -1,6 +1,7 @@
 import { env, SELF } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { MAX_PROGRESS_UPDATES } from "../src/requests";
+import { progressUrlFor } from "../src/index";
 
 const DEVICE = { authorization: "Bearer test-device-token", "content-type": "application/json" };
 let seq = 0;
@@ -202,6 +203,18 @@ describe("POST /v1/bot-progress", () => {
     expect(await get(a.id)).toMatchObject({ status: "completed", answer: "最終" });
   });
 
+  it("never reports a repeat as over the cap, even when a newer update lands at the same moment", async () => {
+    const a = await create();
+    await progress(a.token, a.id, "B");
+    for (let round = 0; round < 5; round++) {
+      const [repeat, fresh] = await Promise.all([progress(a.token, a.id, round === 0 ? "B" : `C${round - 1}`), progress(a.token, a.id, `C${round}`)]);
+      // the repeat is either still the latest (duplicate) or was overtaken and stored again; never 409
+      expect(repeat.status).toBe(200);
+      expect(fresh.status).toBe(200);
+    }
+    expect((await rows(a.id)).length).toBeLessThan(MAX_PROGRESS_UPDATES);
+  });
+
   it("caps the number of updates but never blocks the final answer", async () => {
     const a = await create();
     for (let i = 1; i <= MAX_PROGRESS_UPDATES; i++) expect((await progress(a.token, a.id, `更新 ${i}`)).status).toBe(200);
@@ -213,5 +226,42 @@ describe("POST /v1/bot-progress", () => {
     expect((await rows(a.id)).length).toBe(MAX_PROGRESS_UPDATES);
     expect((await final(a.token, a.id, "最終")).status).toBe(200);
     expect((await get(a.id)).status).toBe("completed");
+  });
+});
+
+describe("progressUrlFor", () => {
+  it("swaps only the last path segment, keeping a prefix and the query", () => {
+    expect(progressUrlFor("https://h.example/v1/bot-results")).toBe("https://h.example/v1/bot-progress");
+    expect(progressUrlFor("https://h.example/relay/v1/bot-results?key=x")).toBe("https://h.example/relay/v1/bot-progress?key=x");
+    expect(progressUrlFor("https://h.example/v1/bot-results/")).toBe("https://h.example/v1/bot-progress");
+  });
+  it("gives none when the result URL is not the expected shape", () => {
+    expect(progressUrlFor("https://h.example/hook")).toBe("");
+    expect(progressUrlFor("not a url")).toBe("");
+  });
+});
+
+describe("expired requests do not hold the slot", () => {
+  it("a new question closes an open request whose result token has expired, and only that", async () => {
+    const stale = await create();
+    await progress(stale.token, stale.id, "確認中");
+    // still valid: the slot is held
+    const blocked = await SELF.fetch("http://x/v1/requests", { method: "POST", headers: DEVICE, body: JSON.stringify({ conversation_id: "c1", client_request_id: uid(), text: "次の質問" }) });
+    expect(blocked.status).toBe(409);
+    await env.DB.prepare("UPDATE requests SET result_token_expires_at='2000-01-01T00:00:00.000Z' WHERE id=?").bind(stale.id).run();
+    const next = await create();
+    expect(await get(stale.id)).toMatchObject({ status: "failed", error: "expired" });
+    expect((await get(next.id)).status).toBe("accepted");
+    // the expired token cannot complete the old request afterwards
+    expect((await final(stale.token, stale.id, "遅すぎる答え")).status).toBe(401);
+    expect((await get(stale.id)).status).toBe("failed");
+  });
+
+  it("a completed request with an old token is left alone", async () => {
+    const done = await create();
+    await final(done.token, done.id, "答え");
+    await env.DB.prepare("UPDATE requests SET result_token_expires_at='2000-01-01T00:00:00.000Z' WHERE id=?").bind(done.id).run();
+    await create();
+    expect(await get(done.id)).toMatchObject({ status: "completed", answer: "答え" });
   });
 });
