@@ -8,7 +8,7 @@ import { error, json } from "./http";
  * so the client sends only bytes. Nothing is stored: neither the audio nor the transcript is written to D1 or logs.
  */
 export const SAMPLE_RATE = 16000;
-const BYTES_PER_SECOND = SAMPLE_RATE * 2;
+export const BYTES_PER_SECOND = SAMPLE_RATE * 2;
 /** 30 s recording cap plus a little slack for the last chunks. */
 export const MAX_PCM_BYTES = BYTES_PER_SECOND * 32;
 /** Anything shorter than 0.3 s cannot be a question. */
@@ -100,9 +100,9 @@ async function transcribe(pcm: Uint8Array, vad: boolean, env: Env): Promise<Resp
   }
 }
 
-class DeadlineError extends Error {}
+export class DeadlineError extends Error {}
 
-function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+export function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new DeadlineError("deadline")), Math.max(ms, 0));
     work.then(
@@ -136,13 +136,16 @@ export function createLimiter(opts: { maxConcurrent: number; maxPerWindow: numbe
   let inFlight = 0;
   let recent: number[] = [];
   return {
-    /** Returns a release function, or null when the call must be rejected. */
-    acquire(): (() => void) | null {
+    /**
+     * Returns a release function, or null when the call must be rejected. `weight` is the number of model
+     * calls the request will make: it takes one concurrency slot but that many places in the window.
+     */
+    acquire(weight = 1): (() => void) | null {
       const t = now();
       recent = recent.filter((x) => t - x < opts.windowMs);
-      if (inFlight >= opts.maxConcurrent || recent.length >= opts.maxPerWindow) return null;
+      if (inFlight >= opts.maxConcurrent || recent.length + weight > opts.maxPerWindow) return null;
       inFlight++;
-      recent.push(t);
+      for (let i = 0; i < weight; i++) recent.push(t);
       let released = false;
       return () => {
         if (released) return;
@@ -153,10 +156,11 @@ export function createLimiter(opts: { maxConcurrent: number; maxPerWindow: numbe
   };
 }
 
-const limiter = createLimiter({ maxConcurrent: 2, maxPerWindow: 20, windowMs: 60_000 });
+// 60 model calls a minute: a comparison run weighs 5, and reading test sentences one after another needs ~4 a minute.
+export const limiter = createLimiter({ maxConcurrent: 2, maxPerWindow: 60, windowMs: 60_000 });
 
 /** Read the body while enforcing the cap on actual bytes, not just on Content-Length. */
-async function readCapped(request: Request, max: number): Promise<Uint8Array | null> {
+export async function readCapped(request: Request, max: number): Promise<Uint8Array | null> {
   if (!request.body) return new Uint8Array(0);
   const reader = request.body.getReader();
   const parts: Uint8Array[] = [];
