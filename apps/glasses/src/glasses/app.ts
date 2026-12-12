@@ -75,13 +75,18 @@ let micStuckOpen = false
 /** A tap on the confirm screen waiting to see whether it is the first half of a double tap. */
 let confirmTap: ReturnType<typeof setTimeout> | null = null
 /**
- * A tap on the confirm screen is acted on only after this long without a double tap or a long press.
- * Some hosts report CLICK as soon as the finger goes down, and DOUBLE_CLICK or LONG_PRESS only later; sending on
- * that first CLICK would send a question the user was about to discard or re-record. 800 ms is meant to cover a
- * typical long-press threshold. The order and timing on the real device are still unverified: the event log
- * shows the gaps, and this value is to be tuned (or removed) from them.
+ * A tap on the confirm screen from an input surface whose behaviour is not known yet is acted on only after
+ * this long without a double tap or a long press. A host could report CLICK as soon as the finger goes down
+ * and DOUBLE_CLICK or LONG_PRESS only later; sending on that first CLICK would send a question the user was
+ * about to discard or re-record.
  */
 const CONFIRM_TAP_DELAY_MS = 800
+/**
+ * Surfaces measured on the real device to report a gesture only once it is decided: no CLICK precedes a
+ * LONG_PRESS or a DOUBLE_CLICK, and none follows a release (ring, event log of 2026-12-12 21:14, app 0.1.3).
+ * Their taps are acted on at once. The temples (1, 3) have not been measured.
+ */
+const DECIDED_GESTURE_SOURCES: ReadonlySet<number> = new Set([2])
 
 // ---------- diagnostics (mirrored on the phone screen, so one screenshot explains a device test) ----------
 
@@ -468,15 +473,26 @@ function clearConfirmTap(): void {
   confirmTap = null
 }
 
-/** Confirm screen tap: decide after a short wait, so a double tap that the host reports as CLICK + DOUBLE discards. */
-function scheduleConfirmDecision(): void {
+function decideConfirm(): void {
+  if (screen.kind !== 'confirm' || busy) return
+  if (screen.choice === 'send') void sendQuestion(screen.text)
+  else void startVoice()
+}
+
+/**
+ * Confirm screen tap. From a surface known to report decided gestures it acts at once; otherwise it waits, so a
+ * double tap or long press that the host might report as CLICK first can still discard or re-record.
+ */
+function scheduleConfirmDecision(source: number | null): void {
   if (confirmTap !== null) return
+  if (source !== null && DECIDED_GESTURE_SOURCES.has(source)) {
+    decideConfirm()
+    return
+  }
   const gen = generation
   confirmTap = setTimeout(() => {
     confirmTap = null
-    if (stale(gen) || screen.kind !== 'confirm' || busy) return
-    if (screen.choice === 'send') void sendQuestion(screen.text)
-    else void startVoice()
+    if (!stale(gen)) decideConfirm()
   }, CONFIRM_TAP_DELAY_MS)
 }
 
@@ -726,7 +742,7 @@ export function handleInput(eventType: OsEventTypeList, source: number | null = 
       else if (input === 'release') break
       else if (confirmTap !== null) break // a tap is being decided; ignore everything but the above
       else if (input === 'up' || input === 'down') setScreen({ ...screen, choice: toggleChoice(screen.choice) })
-      else if (input === 'click') scheduleConfirmDecision()
+      else if (input === 'click') scheduleConfirmDecision(source)
       break
     case 'sending':
       break

@@ -895,14 +895,14 @@ describe('push-to-talk', () => {
     handleInput(RELEASE, RING)
     await settle()
     expect(getScreen()).toMatchObject({ kind: 'confirm', choice: 'send' })
-    handleInput(CLICK, RING) // a host may report the press as CLICK first...
-    handleInput(HOLD, RING) // ...and as LONG_PRESS a moment later
+    handleInput(CLICK, RIGHT) // an unmeasured surface may report the press as CLICK first...
+    handleInput(HOLD, RIGHT) // ...and as LONG_PRESS a moment later
     await settle()
     expect(relay.createRequest).not.toHaveBeenCalled()
     expect(getScreen().kind).toBe('recording')
     expect(recorder.startRecording).toHaveBeenCalledTimes(2)
     relay.transcribe.mockResolvedValue(heard('二回目'))
-    handleInput(RELEASE, RING)
+    handleInput(RELEASE, RIGHT)
     await settle()
     expect(getScreen()).toMatchObject({ kind: 'confirm', text: '二回目' })
   })
@@ -986,10 +986,10 @@ describe('push-to-talk', () => {
     handleInput(RELEASE, RING)
     await settle()
     expect(getScreen().kind).toBe('confirm')
-    handleInput(CLICK, RING) // reported at finger-down
+    handleInput(CLICK, RIGHT) // an unmeasured surface, reported at finger-down
     await vi.advanceTimersByTimeAsync(600)
     expect(relay.createRequest).not.toHaveBeenCalled()
-    handleInput(HOLD, RING) // reported once the press is long enough
+    handleInput(HOLD, RIGHT) // reported once the press is long enough
     await settle()
     expect(relay.createRequest).not.toHaveBeenCalled()
     expect(getScreen().kind).toBe('recording')
@@ -1043,5 +1043,48 @@ describe('push-to-talk', () => {
     await settle()
     expect(recorder.startRecording).toHaveBeenCalledTimes(1)
     expect(recorder.stopRecording).toHaveBeenCalledTimes(1)
+  })
+
+  it('a ring tap on the confirm screen sends at once: the ring reports gestures only once they are decided', async () => {
+    await bootVoice('すぐ送る')
+    relay.createRequest.mockResolvedValue(req({ status: 'completed', answer: 'ok' }))
+    handleInput(HOLD, RING)
+    await settle()
+    handleInput(RELEASE, RING)
+    await settle()
+    expect(getScreen().kind).toBe('confirm')
+    handleInput(CLICK, RING)
+    await flush() // no timer advance
+    expect(relay.createRequest).toHaveBeenCalledTimes(1)
+    expect(relay.createRequest).toHaveBeenCalledWith(expect.objectContaining({ text: 'すぐ送る' }))
+  })
+
+  it('a tap from the temple or from an unknown source still waits before sending', async () => {
+    await bootVoice('待ってから送る')
+    relay.createRequest.mockResolvedValue(req({ status: 'completed', answer: 'ok' }))
+    handleInput(HOLD, RING)
+    await settle()
+    handleInput(RELEASE, RING)
+    await settle()
+    handleInput(CLICK, RIGHT)
+    await flush()
+    expect(relay.createRequest).not.toHaveBeenCalled()
+    handleInput(DOUBLE, RIGHT)
+    await settle()
+    expect(relay.createRequest).not.toHaveBeenCalled()
+    expect(getScreen()).toMatchObject({ kind: 'idle', notice: '送信をやめました' })
+  })
+
+  it('a ring tap on "record again" starts recording at once', async () => {
+    await bootVoice()
+    handleInput(HOLD, RING)
+    await settle()
+    handleInput(RELEASE, RING)
+    await settle()
+    handleInput(DOWN)
+    handleInput(CLICK, RING)
+    await flush()
+    expect(recorder.startRecording).toHaveBeenCalledTimes(2)
+    expect(relay.createRequest).not.toHaveBeenCalled()
   })
 })
