@@ -52,6 +52,9 @@ node scripts/send-to-routine.mjs "今日の東京の天気は？" test-001
 | --- | --- | --- |
 | POST /v1/requests | Bearer DEVICE_TOKEN | 依頼作成。202 + request_id。同じ client_request_id は既存を 200 で返す。未完了が 1 件あれば 409 |
 | GET /v1/requests/{id} | Bearer DEVICE_TOKEN | 状態・回答取得 |
+| POST /v1/requests/{id}/abandon | Bearer DEVICE_TOKEN | 依頼の中断。枠を空ける |
+| POST /v1/transcriptions?vad=0\|1 | Bearer DEVICE_TOKEN | 文字起こし。本文は生の PCM（16 kHz・16 bit LE・モノラル、0.3〜32 秒）。`{text, audio_seconds, elapsed_ms, model, vad}` を返す。保存なし |
+| GET /v1/whoami | Bearer DEVICE_TOKEN | 診断。WebView の Origin と User-Agent を返す |
 | POST /v1/bot-results | Bearer 依頼ごとの result_token | Bot からの回答投稿 `{request_id, answer}`。同一回答の再送は 200、異なる回答は 409 |
 
 ## Even Hub への導入（実機）
@@ -63,3 +66,11 @@ node scripts/send-to-routine.mjs "今日の東京の天気は？" test-001
 4. グラス側: タップで固定文を送信 → 待機 → 回答。スワイプでページ、タップで新しい質問、2 回タップで終了・中断
 
 注意: `app.json` の `name`（現在 "Bot Relay"）は未決定。Even Hub の審査規則で "Even" を含めてはならない（docs/phase0-research.md 参照）。
+
+## 文字起こしの確認（Phase 3）
+
+- 中継だけを試す: 16 kHz・16 bit・モノラルの PCM を用意して `apps/relay/scripts/transcribe-test.sh <file.pcm> [vad:0|1]`（本番に送る。Workers AI の利用量を消費する）
+  - 合成音声の作り方: `say -v Kyoko -o q.aiff "今日の天気を教えて"` → `ffmpeg -i q.aiff -f s16le -acodec pcm_s16le -ar 16000 -ac 1 q.pcm`
+- シミュレーターで試す: 開発サーバーを空いているポートで起動し（5173 は他のプロジェクトと衝突しやすい）、URL の末尾に `&mic=6` を付けると 6 秒録音して結果をコンソールに出す（開発ビルドのみ）。音声は Mac のマイクから入る
+- 実機で試す: スマホ側画面の「マイク検証」で録音開始 → 話す → 停止。受信統計と文字起こし結果が表示される
+- テストは偽の AI を差し込むので、モデルは呼ばれない（`remoteBindings: false`）
