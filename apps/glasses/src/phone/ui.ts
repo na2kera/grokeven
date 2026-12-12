@@ -18,7 +18,7 @@ function describe(screen: Screen): string {
     case 'transcribing': return '文字起こし中…'
     case 'confirm': return `確認待ち: 「${screen.text}」（選択: ${screen.choice === 'send' ? '送信' : '録り直し'}）`
     case 'sending': return '送信中…'
-    case 'waiting': return `回答待ち (${screen.status}) request_id: ${screen.requestId}`
+    case 'waiting': return `回答待ち (${screen.status})${screen.progress ? ` 途中経過 #${screen.progress.seq}: ${screen.progress.message}` : ''}${screen.timedOut ? ' / 時間超過' : ''}`
     case 'answer': return `回答あり (${screen.pages.length} ページ)`
     case 'error': return `エラー: ${screen.message.replace(/\n/g, ' ')}`
   }

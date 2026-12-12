@@ -16,23 +16,70 @@ export type Screen =
   /** The recognized question, waiting for the user to send it or record again. Nothing is sent before this tap. */
   | { kind: 'confirm'; text: string; choice: ConfirmChoice }
   | { kind: 'sending' }
-  | { kind: 'waiting'; requestId: string; startedAt: number; status: RequestStatus; timedOut: boolean }
+  /** `progress`: the Bot's latest interim update, shown instead of the plain waiting message. */
+  | { kind: 'waiting'; requestId: string; startedAt: number; status: RequestStatus; timedOut: boolean; progress: ProgressView | null }
   | { kind: 'answer'; requestId: string; pages: string[][]; page: number }
   /** `text`: the question to re-send on retry when there is no request to resume. */
   | { kind: 'error'; message: string; requestId: string | null; retryable: boolean; text?: string }
 
+/** An interim update as shown on the glasses: the status line, then the partial answer, paged like an answer. */
+export interface ProgressView {
+  seq: number
+  message: string
+  pages: string[][]
+  page: number
+  /** when this device first saw this update (ms); the wait limit counts from here */
+  seenAt: number
+}
+
 export type AnswerScreen = Extract<Screen, { kind: 'answer' }>
+export type WaitingScreen = Extract<Screen, { kind: 'waiting' }>
 /** 'hold' / 'release': a long press started / ended (push-to-talk). */
 export type Input = 'click' | 'double' | 'up' | 'down' | 'hold' | 'release'
 
 export const WAIT_LIMIT_MS = 120_000
+/**
+ * Once the Bot has said it is working on it (an interim update), waiting is expected to take minutes:
+ * keep checking by ourselves this long after the latest update before asking the user to tap.
+ */
+export const PROGRESS_WAIT_LIMIT_MS = 600_000
 export const POLL_FAST_MS = 2_000
 export const POLL_SLOW_MS = 5_000
+export const POLL_IDLE_MS = 15_000
 export const POLL_FAST_WINDOW_MS = 60_000
+export const POLL_SLOW_WINDOW_MS = 300_000
 
 /** Poll interval as a function of elapsed waiting time (spec 5.3: 2s, longer when waiting long). */
 export function pollInterval(elapsedMs: number): number {
-  return elapsedMs < POLL_FAST_WINDOW_MS ? POLL_FAST_MS : POLL_SLOW_MS
+  if (elapsedMs < POLL_FAST_WINDOW_MS) return POLL_FAST_MS
+  return elapsedMs < POLL_SLOW_WINDOW_MS ? POLL_SLOW_MS : POLL_IDLE_MS
+}
+
+/**
+ * Whether automatic checking should stop and leave the next check to a tap. Without an interim update the
+ * limit is 120 s from the send (spec 5.3). With one, it is 10 minutes from when the latest update was first
+ * seen: a new update restarts it, re-reading the same update does not. Passing the limit never means the Bot
+ * has stopped; the request is not abandoned.
+ */
+export function waitLimitPassed(startedAt: number, progress: Pick<ProgressView, 'seenAt'> | null, now: number): boolean {
+  return progress ? now - progress.seenAt >= PROGRESS_WAIT_LIMIT_MS : now - startedAt >= WAIT_LIMIT_MS
+}
+
+/** The pages of an interim update: the status line in brackets, a blank line, then the partial answer. */
+export function progressPages(message: string, partialAnswer: string | null): string[][] {
+  const head = wrapText(`【${message}】`)
+  const lines = partialAnswer && partialAnswer.trim() !== '' ? [...head, '', ...wrapText(partialAnswer)] : head
+  const pages: string[][] = []
+  for (let i = 0; i < lines.length; i += LINES_PER_PAGE) pages.push(lines.slice(i, i + LINES_PER_PAGE))
+  return pages.length ? pages : [['']]
+}
+
+export function turnProgressPage(screen: WaitingScreen, input: Input): WaitingScreen {
+  const p = screen.progress
+  if (!p) return screen
+  if (input === 'down' && p.page < p.pages.length - 1) return { ...screen, progress: { ...p, page: p.page + 1 } }
+  if (input === 'up' && p.page > 0) return { ...screen, progress: { ...p, page: p.page - 1 } }
+  return screen
 }
 
 export const STATUS_LABEL: Record<RequestStatus, string> = {
@@ -104,7 +151,9 @@ export function headerFor(screen: Screen): string {
     case 'transcribing': return 'Bot Relay  文字起こし中'
     case 'confirm': return 'Bot Relay  確認'
     case 'sending': return 'Bot Relay  送信中'
-    case 'waiting': return `Bot Relay  ${screen.timedOut ? '時間超過' : STATUS_LABEL[screen.status]}`
+    case 'waiting':
+      if (screen.progress) return `途中経過  ${screen.progress.page + 1}/${screen.progress.pages.length}${screen.timedOut ? '  時間超過' : ''}`
+      return `Bot Relay  ${screen.timedOut ? '時間超過' : STATUS_LABEL[screen.status]}`
     case 'answer': return `回答  ${screen.page + 1}/${screen.pages.length}`
     case 'error': return 'Bot Relay  エラー'
   }
@@ -118,7 +167,9 @@ export function footerFor(screen: Screen, mode: InputMode = 'fixed'): string {
     case 'transcribing': return '2回タップ: やめる'
     case 'confirm': return 'スワイプ: 選択  タップ: 決定  2回: やめる'
     case 'sending': return ' '
-    case 'waiting': return screen.timedOut ? 'タップ: 再確認   2回: 中断' : '2回タップ: 中断'
+    case 'waiting':
+      if (screen.timedOut) return 'タップ: 再確認   2回: 中断'
+      return screen.progress && screen.progress.pages.length > 1 ? 'スワイプ: ページ  2回タップ: 中断' : '2回タップ: 中断'
     case 'answer': return mode === 'voice' ? 'スワイプ:ページ 長押し/タップ:新規 2回:終了' : 'スワイプ: ページ  タップ: 新規  2回: 終了'
     case 'error': return screen.retryable ? 'タップ: 再試行   2回: 戻る' : '2回タップ: 戻る'
   }
@@ -132,7 +183,10 @@ export function screenForRequest(req: RelayRequest, pagesOf: (text: string) => s
     case 'failed':
       return {
         kind: 'error',
-        message: req.error === 'abandoned' ? '依頼を中断しました' : `Botへの送信に失敗しました\n(${req.error ?? 'failed'})`,
+        message:
+          req.error === 'abandoned' ? '依頼を中断しました'
+          : req.error === 'expired' ? '回答が届かないまま\n期限が切れました'
+          : `Botへの送信に失敗しました\n(${req.error ?? 'failed'})`,
         requestId: req.request_id,
         retryable: false,
       }

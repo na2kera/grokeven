@@ -16,6 +16,11 @@ export interface RelayRequest {
   status: RequestStatus
   answer: string | null
   error: string | null
+  /**
+   * The Bot's latest interim update while the request is still open (for example while it asks another bot).
+   * `seq` grows by one per update. Absent on relays that predate it.
+   */
+  progress?: { seq: number; message: string; partial_answer: string | null; at: string | null } | null
 }
 
 export class RelayError extends Error {

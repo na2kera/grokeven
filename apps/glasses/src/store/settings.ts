@@ -24,6 +24,12 @@ export interface PendingRequest {
   conversationId: string
   text: string
   startedAt: number
+  /**
+   * The newest interim update this device has shown, and when it first saw it. Kept so that reopening the app
+   * does not restart the "time since the last update" clock for an update it had already seen.
+   */
+  progressSeq?: number
+  progressSeenAt?: number
 }
 
 interface Stamped<T> {
@@ -120,6 +126,9 @@ function validatePending(v: unknown): PendingRequest | null {
     conversationId: typeof p.conversationId === 'string' ? p.conversationId : '',
     text: typeof p.text === 'string' ? p.text : '',
     startedAt: p.startedAt,
+    ...(typeof p.progressSeq === 'number' && typeof p.progressSeenAt === 'number'
+      ? { progressSeq: p.progressSeq, progressSeenAt: p.progressSeenAt }
+      : {}),
   }
 }
 

@@ -17,14 +17,16 @@ import {
   headerFor,
   idlePreview,
   pollInterval,
+  progressPages,
   RECORDING_MESSAGE,
   screenForRequest,
   toggleChoice,
   TRANSCRIBING_MESSAGE,
   turnPage,
+  turnProgressPage,
   voiceIdleLines,
   waitingMessage,
-  WAIT_LIMIT_MS,
+  waitLimitPassed,
 } from './state.ts'
 
 /**
@@ -173,7 +175,7 @@ function initialScreen(): Screen {
   if (!isConfigured()) return { kind: 'unconfigured' }
   const pending = getPending()
   if (pending?.requestId) {
-    return { kind: 'waiting', requestId: pending.requestId, startedAt: pending.startedAt, status: 'accepted', timedOut: false }
+    return { kind: 'waiting', requestId: pending.requestId, startedAt: pending.startedAt, status: 'accepted', timedOut: false, progress: null }
   }
   return { kind: 'idle' }
 }
@@ -195,7 +197,7 @@ export function refresh(): void {
   if (screen.kind === 'unconfigured') {
     // Token was just saved. Resume a pending request if there is one.
     if (pending?.requestId) {
-      setScreen({ kind: 'waiting', requestId: pending.requestId, startedAt: pending.startedAt, status: 'accepted', timedOut: false })
+      setScreen({ kind: 'waiting', requestId: pending.requestId, startedAt: pending.startedAt, status: 'accepted', timedOut: false, progress: null })
       schedulePoll(0)
     } else setScreen({ kind: 'idle' })
   } else if (screen.kind === 'waiting') schedulePoll(0)
@@ -260,6 +262,7 @@ function bodyLines(): string[] {
     case 'sending':
       return centeredMessage('送信しています…')
     case 'waiting':
+      if (screen.progress) return screen.progress.pages[screen.progress.page] ?? ['']
       return centeredMessage(waitingMessage(screen.status, Date.now() - screen.startedAt, screen.timedOut))
     case 'answer':
       return screen.pages[screen.page] ?? ['']
@@ -584,10 +587,26 @@ async function applyRequest(req: RelayRequest, startedAt: number, gen: number): 
     setScreen(done)
     return
   }
-  const elapsed = Date.now() - startedAt
-  const timedOut = (screen.kind === 'waiting' && screen.timedOut) || elapsed >= WAIT_LIMIT_MS
-  setScreen({ kind: 'waiting', requestId: req.request_id, startedAt, status: req.status, timedOut })
-  if (!timedOut) schedulePoll(pollInterval(elapsed))
+  const now = Date.now()
+  const prev = screen.kind === 'waiting' ? screen : null
+  let progress = prev?.progress ?? null
+  let isNew = false
+  if (req.progress && req.progress.seq > (progress?.seq ?? 0)) {
+    // A newer interim update. If this device had already shown it before the app was reopened, keep counting
+    // from then; otherwise the clock starts now.
+    const pending = getPending()
+    const known = pending?.requestId === req.request_id && pending.progressSeq === req.progress.seq && pending.progressSeenAt !== undefined
+    const seenAt = known ? pending!.progressSeenAt! : now
+    progress = { seq: req.progress.seq, message: req.progress.message, pages: progressPages(req.progress.message, req.progress.partial_answer), page: 0, seenAt }
+    isNew = true
+    if (!known && pending?.requestId === req.request_id) void setPending({ ...pending, progressSeq: progress.seq, progressSeenAt: seenAt })
+  }
+  const timedOut = waitLimitPassed(startedAt, progress, now)
+  // While an interim update is on screen, redraw only when something changed: the wearer may be reading or
+  // paging it. The plain waiting screen is redrawn on every check so that its seconds counter moves.
+  const unchanged = prev !== null && prev.progress !== null && !isNew && prev.status === req.status && prev.timedOut === timedOut
+  if (!unchanged) setScreen({ kind: 'waiting', requestId: req.request_id, startedAt, status: req.status, timedOut, progress })
+  if (!timedOut) schedulePoll(pollInterval(now - startedAt))
 }
 
 function schedulePoll(delayMs: number): void {
@@ -612,11 +631,11 @@ async function poll(gen: number): Promise<void> {
   } catch (e) {
     if (stale(gen) || screen.kind !== 'waiting') return
     if (e instanceof RelayError && e.code === 'network') {
-      // Transient: keep waiting, but the 120s limit still applies (spec 5.3).
-      const elapsed = Date.now() - startedAt
-      const timedOut = screen.timedOut || elapsed >= WAIT_LIMIT_MS
-      setScreen({ ...screen, timedOut })
-      if (!timedOut) schedulePoll(pollInterval(elapsed))
+      // Transient: keep waiting, but the wait limit still applies (spec 5.3).
+      const now = Date.now()
+      const timedOut = screen.timedOut || waitLimitPassed(startedAt, screen.progress, now)
+      if (timedOut !== screen.timedOut || !screen.progress) setScreen({ ...screen, timedOut })
+      if (!timedOut) schedulePoll(pollInterval(now - startedAt))
       return
     }
     await handleRelayError(e, requestId, gen)
@@ -688,7 +707,7 @@ async function abandonCurrent(): Promise<void> {
 function resume(requestId: string): void {
   const startedAt = getPending()?.startedAt ?? Date.now()
   generation++
-  setScreen({ kind: 'waiting', requestId, startedAt, status: 'accepted', timedOut: false })
+  setScreen({ kind: 'waiting', requestId, startedAt, status: 'accepted', timedOut: false, progress: null })
   schedulePoll(0)
 }
 
@@ -749,6 +768,10 @@ export function handleInput(eventType: OsEventTypeList, source: number | null = 
     case 'waiting':
       if (input === 'double') void abandonCurrent()
       else if (input === 'click' && screen.timedOut) schedulePoll(0) // 状況を再確認
+      else if ((input === 'up' || input === 'down') && screen.progress) {
+        const next = turnProgressPage(screen, input)
+        if (next !== screen) setScreen(next)
+      }
       break
     case 'answer':
       if (busy) break

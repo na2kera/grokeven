@@ -35,3 +35,39 @@ describe('state', () => {
     expect(turnPage(turnPage(s, 'down'), 'down').page).toBe(1)
   })
 })
+
+describe('interim updates (pure helpers)', () => {
+  it('slows polling in three steps', async () => {
+    const { pollInterval } = await import('../src/glasses/state.ts')
+    expect(pollInterval(0)).toBe(2000)
+    expect(pollInterval(59_999)).toBe(2000)
+    expect(pollInterval(60_000)).toBe(5000)
+    expect(pollInterval(299_999)).toBe(5000)
+    expect(pollInterval(300_000)).toBe(15_000)
+  })
+
+  it('counts the wait limit from the send, or from when the latest update was first seen', async () => {
+    const { waitLimitPassed } = await import('../src/glasses/state.ts')
+    expect(waitLimitPassed(0, null, 119_999)).toBe(false)
+    expect(waitLimitPassed(0, null, 120_000)).toBe(true)
+    expect(waitLimitPassed(0, { seenAt: 100_000 }, 500_000)).toBe(false)
+    expect(waitLimitPassed(0, { seenAt: 100_000 }, 700_000)).toBe(true)
+  })
+
+  it('lays out the status line, a blank line and the partial answer, eight lines to a page', async () => {
+    const { progressPages } = await import('../src/glasses/state.ts')
+    expect(progressPages('確認中', null)).toEqual([['【確認中】']])
+    expect(progressPages('確認中', '  ')).toEqual([['【確認中】']])
+    expect(progressPages('確認中', '途中の答え')).toEqual([['【確認中】', '', '途中の答え']])
+    const pages = progressPages('確認中', 'あ'.repeat(22 * 20))
+    expect(pages.length).toBe(3)
+    expect(pages.every(p => p.length <= 8)).toBe(true)
+  })
+
+  it('explains an expired request', async () => {
+    const { screenForRequest } = await import('../src/glasses/state.ts')
+    const s = screenForRequest({ request_id: 'r', conversation_id: 'c', client_request_id: 'k', text: 'q', status: 'failed', answer: null, error: 'expired' }, () => [['']])
+    expect(s).toMatchObject({ kind: 'error', retryable: false })
+    expect((s as any).message).toContain('期限が切れました')
+  })
+})

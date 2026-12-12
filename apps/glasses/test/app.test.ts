@@ -1088,3 +1088,150 @@ describe('push-to-talk', () => {
     expect(relay.createRequest).not.toHaveBeenCalled()
   })
 })
+
+// ---------- interim updates from the Bot ----------
+
+const working = (seq: number, message: string, partial: string | null = null) =>
+  req({ status: 'processing', progress: { seq, message, partial_answer: partial, at: '2026-12-12T00:00:00.000Z' } })
+const headerNow = () => (sdk.rebuild.mock.calls.at(-1) as any)[0].p.textObject[1].content as string
+const bodyNow = () => (sdk.rebuild.mock.calls.at(-1) as any)[0].p.textObject[2].content as string
+
+/** Voice mode, a question confirmed and sent, the relay answering "accepted" to the create call. */
+async function sendVoiceQuestion() {
+  await bootVoice('ハッカソンマンに聞いて')
+  relay.createRequest.mockResolvedValue(req())
+  handleInput(HOLD, RING)
+  await settle()
+  handleInput(RELEASE, RING)
+  await settle()
+  handleInput(CLICK, RING)
+  await flush()
+  expect(getScreen().kind).toBe('waiting')
+}
+
+describe('interim updates', () => {
+  it('shows the status line and the partial answer while waiting, then the final answer', async () => {
+    relay.getRequest.mockResolvedValueOnce(working(1, 'ハッカソンマンに確認中', 'いま分かるのはここまでです')).mockResolvedValue(req({ status: 'completed', answer: '最終の答え' }))
+    await sendVoiceQuestion()
+    await vi.advanceTimersByTimeAsync(2100)
+    expect(getScreen()).toMatchObject({ kind: 'waiting', status: 'processing', timedOut: false, progress: { seq: 1, message: 'ハッカソンマンに確認中', page: 0 } })
+    expect(headerNow()).toBe('途中経過  1/1')
+    expect(bodyNow()).toContain('【ハッカソンマンに確認中】')
+    expect(bodyNow()).toContain('いま分かるのはここまでです')
+    await vi.advanceTimersByTimeAsync(2100)
+    expect(getScreen()).toMatchObject({ kind: 'answer', pages: [['最終の答え']] })
+  })
+
+  it('does not redraw while the same update is on screen, so reading and paging are not disturbed', async () => {
+    relay.getRequest.mockResolvedValue(working(1, '確認中', '途中の答え'))
+    await sendVoiceQuestion()
+    await vi.advanceTimersByTimeAsync(2100)
+    const draws = sdk.rebuild.mock.calls.length
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(relay.getRequest.mock.calls.length).toBeGreaterThan(5)
+    expect(sdk.rebuild.mock.calls.length).toBe(draws)
+  })
+
+  it('pages a long partial answer with swipes; a newer update replaces it and returns to the first page', async () => {
+    const long = '途中までの長い答えです。'.repeat(30)
+    relay.getRequest.mockResolvedValue(working(1, '確認中', long))
+    await sendVoiceQuestion()
+    await vi.advanceTimersByTimeAsync(2100)
+    const pages = (getScreen() as any).progress.pages.length
+    expect(pages).toBeGreaterThan(1)
+    handleInput(DOWN)
+    expect(getScreen()).toMatchObject({ progress: { page: 1 } })
+    expect(headerNow()).toBe(`途中経過  2/${pages}`)
+    handleInput(UP)
+    handleInput(UP)
+    expect(getScreen()).toMatchObject({ progress: { page: 0 } })
+    handleInput(DOWN)
+    relay.getRequest.mockResolvedValue(working(2, '返事が来ました。まとめています', '新しい途中の答え'))
+    await vi.advanceTimersByTimeAsync(2100)
+    expect(getScreen()).toMatchObject({ progress: { seq: 2, page: 0, message: '返事が来ました。まとめています' } })
+    expect(bodyNow()).toContain('新しい途中の答え')
+  })
+
+  it('keeps checking by itself well past 120 s once the Bot has reported in, and stops 10 minutes after the latest update', async () => {
+    relay.getRequest.mockResolvedValue(working(1, '確認中'))
+    await sendVoiceQuestion()
+    await vi.advanceTimersByTimeAsync(2100)
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(getScreen()).toMatchObject({ kind: 'waiting', timedOut: false })
+    const before = relay.getRequest.mock.calls.length
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(relay.getRequest.mock.calls.length).toBeGreaterThan(before) // still polling, slowly
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(getScreen()).toMatchObject({ kind: 'waiting', timedOut: true, progress: { seq: 1 } })
+    expect(headerNow()).toContain('時間超過')
+    const stopped = relay.getRequest.mock.calls.length
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(relay.getRequest.mock.calls.length).toBe(stopped)
+  })
+
+  it('a tap after the limit re-checks; a newer update clears the timeout and resumes checking', async () => {
+    relay.getRequest.mockResolvedValue(working(1, '確認中'))
+    await sendVoiceQuestion()
+    await vi.advanceTimersByTimeAsync(2100)
+    // the limit is noticed at the next check, and checks are 15 s apart by now
+    await vi.advanceTimersByTimeAsync(620_000)
+    expect(getScreen()).toMatchObject({ timedOut: true })
+    handleInput(CLICK) // re-check: nothing new
+    await flush()
+    expect(getScreen()).toMatchObject({ timedOut: true, progress: { seq: 1 } })
+    relay.getRequest.mockResolvedValue(working(2, 'もう少しかかります'))
+    handleInput(CLICK)
+    await flush()
+    expect(getScreen()).toMatchObject({ timedOut: false, progress: { seq: 2 } })
+    const calls = relay.getRequest.mock.calls.length
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(relay.getRequest.mock.calls.length).toBeGreaterThan(calls)
+  })
+
+  it('remembers when an update was first seen, so reopening the app does not restart its clock', async () => {
+    relay.getRequest.mockResolvedValue(working(1, '確認中'))
+    await sendVoiceQuestion()
+    await vi.advanceTimersByTimeAsync(2100)
+    await flush()
+    const saved = getPending()!
+    expect(saved.progressSeq).toBe(1)
+    expect(typeof saved.progressSeenAt).toBe('number')
+    // 11 minutes later the app is opened again and the relay still reports the same update
+    vi.setSystemTime(Date.now() + 660_000)
+    await loadModules()
+    await initSettingsStore(bridge)
+    await initGlasses(bridge)
+    await flush()
+    expect(getScreen()).toMatchObject({ kind: 'waiting', timedOut: true, progress: { seq: 1, seenAt: saved.progressSeenAt } })
+  })
+
+  it('double tap abandons from the interim view', async () => {
+    relay.getRequest.mockResolvedValue(working(1, '確認中', '途中'))
+    relay.abandonRequest.mockResolvedValue(req({ status: 'failed', error: 'abandoned' }))
+    await sendVoiceQuestion()
+    await vi.advanceTimersByTimeAsync(2100)
+    handleInput(DOUBLE)
+    await flush()
+    expect(relay.abandonRequest).toHaveBeenCalledTimes(1)
+    expect(getScreen().kind).toBe('idle')
+    expect(getPending()).toBeNull()
+  })
+
+  it('without an interim update the 120 s limit is unchanged', async () => {
+    relay.getRequest.mockResolvedValue(req())
+    await sendVoiceQuestion()
+    await vi.advanceTimersByTimeAsync(125_000)
+    expect(getScreen()).toMatchObject({ kind: 'waiting', timedOut: true, progress: null })
+  })
+
+  it('a network error while an update is shown keeps the update on screen', async () => {
+    const { RelayError } = await import('../src/api/relay.ts')
+    relay.getRequest.mockResolvedValueOnce(working(1, '確認中', '途中')).mockRejectedValue(new RelayError('net', 'network'))
+    await sendVoiceQuestion()
+    await vi.advanceTimersByTimeAsync(2100)
+    const draws = sdk.rebuild.mock.calls.length
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(getScreen()).toMatchObject({ kind: 'waiting', progress: { seq: 1 }, timedOut: false })
+    expect(sdk.rebuild.mock.calls.length).toBe(draws)
+  })
+})
