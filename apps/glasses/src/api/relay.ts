@@ -84,35 +84,45 @@ export interface Transcription {
 const TRANSCRIBE_TIMEOUT_MS = 40000
 
 /** Sends raw PCM (16 kHz s16le mono; the format is fixed server-side). Nothing is stored on the relay. */
-export async function transcribe(pcm: Uint8Array, opts: { vad: boolean }): Promise<Transcription> {
+export async function transcribe(pcm: Uint8Array, opts: { vad: boolean; signal?: AbortSignal }): Promise<Transcription> {
   const { baseUrl, deviceToken } = getSettings()
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), TRANSCRIBE_TIMEOUT_MS)
-  let res: Response
+  const abort = () => controller.abort()
+  // The timer covers the response body too: headers arriving must not disarm it.
+  const timer = setTimeout(abort, TRANSCRIBE_TIMEOUT_MS)
+  if (opts.signal?.aborted) abort()
+  opts.signal?.addEventListener('abort', abort, { once: true })
   try {
-    res = await fetch(`${baseUrl}/v1/transcriptions?vad=${opts.vad ? '1' : '0'}`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${deviceToken}`, 'content-type': 'application/octet-stream' },
-      // Copy into a plain ArrayBuffer so the body is exactly these bytes.
-      body: pcm.slice().buffer,
-      signal: controller.signal,
-    })
-  } catch (e) {
-    throw new RelayError(`network error: ${(e as Error).message}`, 'network')
+    let res: Response
+    try {
+      res = await fetch(`${baseUrl}/v1/transcriptions?vad=${opts.vad ? '1' : '0'}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${deviceToken}`, 'content-type': 'application/octet-stream' },
+        // Copy into a plain ArrayBuffer so the body is exactly these bytes.
+        body: pcm.slice().buffer,
+        signal: controller.signal,
+      })
+    } catch (e) {
+      throw new RelayError(`network error: ${(e as Error).message}`, 'network')
+    }
+    if (res.status === 401) throw new RelayError('unauthorized', 'unauthorized', 401)
+    let body: unknown
+    try {
+      body = await res.json()
+    } catch (e) {
+      if (controller.signal.aborted) throw new RelayError(`network error: ${(e as Error).message}`, 'network')
+      body = null
+    }
+    if (!res.ok) {
+      const code = (body as { error?: { code?: string } } | null)?.error?.code ?? ''
+      throw new RelayError(`server error ${res.status}${code ? ` ${code}` : ''}`, 'server', res.status)
+    }
+    if (!body || typeof (body as Transcription).text !== 'string') throw new RelayError('server error: invalid response', 'server', res.status)
+    return body as Transcription
   } finally {
     clearTimeout(timer)
+    opts.signal?.removeEventListener('abort', abort)
   }
-  if (res.status === 401) throw new RelayError('unauthorized', 'unauthorized', 401)
-  if (!res.ok) {
-    let code = ''
-    try {
-      code = ((await res.json()) as { error?: { code?: string } }).error?.code ?? ''
-    } catch {
-      // non-JSON error body
-    }
-    throw new RelayError(`server error ${res.status}${code ? ` ${code}` : ''}`, 'server', res.status)
-  }
-  return (await res.json()) as Transcription
 }
 
 export function whoami() {

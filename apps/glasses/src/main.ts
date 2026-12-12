@@ -2,7 +2,7 @@ import { waitForEvenAppBridge, OsEventTypeList } from '@evenrealities/even_hub_s
 import { initGlasses, handleInput, refresh, dispose } from './glasses/app.ts'
 import { resolveEventType } from './events.ts'
 import { initSettingsStore } from './store/settings.ts'
-import { mountPhoneUI, runMicSpikeForDev } from './phone/ui.ts'
+import { mountPhoneUI, runMicSpikeForDev, interruptMicSpike, disposeMicSpike } from './phone/ui.ts'
 import { initRecorder, onAudioFrame, disposeRecorder } from './audio/recorder.ts'
 
 const bridge = await waitForEvenAppBridge()
@@ -21,6 +21,7 @@ let cleanedUp = false
 function cleanup() {
   if (cleanedUp) return
   cleanedUp = true
+  disposeMicSpike()
   disposeRecorder()
   dispose()
   unsubscribe()
@@ -38,6 +39,11 @@ const unsubscribe = bridge.onEvenHubEvent(event => {
     cleanup()
     return
   }
+  if (eventType === OsEventTypeList.FOREGROUND_EXIT_EVENT) {
+    // Capture may be interrupted in the background (Even Hub docs); never keep recording or send unattended.
+    interruptMicSpike('グラスのアプリが背面に移った')
+    return
+  }
   if (eventType === OsEventTypeList.FOREGROUND_ENTER_EVENT) {
     refresh()
     return
@@ -45,4 +51,8 @@ const unsubscribe = bridge.onEvenHubEvent(event => {
   handleInput(eventType)
 })
 
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') interruptMicSpike('スマホの画面が非表示になった')
+})
+window.addEventListener('pagehide', () => interruptMicSpike('スマホの画面が閉じられた'))
 window.addEventListener('beforeunload', cleanup)

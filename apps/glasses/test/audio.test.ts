@@ -1,4 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createMicSpike, type SpikeView } from '../src/audio/spike.ts'
+import type { Recording } from '../src/audio/recorder.ts'
 import { computeStats, concat, formatStats, levels, toBytes, MAX_RECORDING_BYTES } from '../src/audio/stats.ts'
 
 vi.mock('@evenrealities/even_hub_sdk', () => ({
@@ -73,6 +75,15 @@ describe('computeStats', () => {
   })
 })
 
+/** A promise whose resolution the test controls, to hold an async step open. */
+function deferred<T>() {
+  let resolve!: (v: T) => void
+  let reject!: (e: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+const tick = () => new Promise(resolve => setTimeout(resolve, 0))
+
 describe('recorder', () => {
   type Recorder = typeof import('../src/audio/recorder.ts')
   let rec: Recorder
@@ -83,6 +94,7 @@ describe('recorder', () => {
     audioControl = vi.fn(async () => true)
     rec.initRecorder({ audioControl } as any)
   })
+  afterEach(() => vi.useRealTimers())
 
   it('opens the glasses mic, collects frames and closes on stop', async () => {
     await rec.startRecording(() => {})
@@ -94,8 +106,9 @@ describe('recorder', () => {
     expect(audioControl).toHaveBeenLastCalledWith(false, 'glasses')
     expect(r!.pcm.length).toBe(6400)
     expect(r!.stats.events).toBe(2)
-    expect(r!.capped).toBe(false)
+    expect(r).toMatchObject({ limit: null, micClosed: true })
     expect(rec.isRecording()).toBe(false)
+    expect(rec.micLeftOpen()).toBe(false)
   })
 
   it('drops frames when not recording and after stop', async () => {
@@ -108,13 +121,19 @@ describe('recorder', () => {
     expect(await rec.stopRecording()).toBeNull()
   })
 
-  it('reports a refused start and stays idle', async () => {
+  it('reports a refused start and stays idle with the mic considered closed', async () => {
     audioControl.mockResolvedValueOnce(false)
     await expect(rec.startRecording(() => {})).rejects.toThrow('マイクを開始できませんでした')
     expect(rec.isRecording()).toBe(false)
+    expect(rec.micLeftOpen()).toBe(false)
+  })
+
+  it('closes the mic when the open call fails with an unknown outcome', async () => {
     audioControl.mockRejectedValueOnce(new Error('bridge down'))
     await expect(rec.startRecording(() => {})).rejects.toThrow('bridge down')
+    expect(audioControl).toHaveBeenLastCalledWith(false, 'glasses')
     expect(rec.isRecording()).toBe(false)
+    expect(rec.micLeftOpen()).toBe(false)
   })
 
   it('refuses a second start while recording', async () => {
@@ -123,23 +142,267 @@ describe('recorder', () => {
   })
 
   it('stops accepting audio at the 30 s cap and signals once', async () => {
-    const onCap = vi.fn()
-    await rec.startRecording(onCap)
+    const onLimit = vi.fn()
+    await rec.startRecording(onLimit)
     const big = new Uint8Array(MAX_RECORDING_BYTES / 2)
     rec.onAudioFrame({ audioPcm: big })
-    expect(onCap).not.toHaveBeenCalled()
+    expect(onLimit).not.toHaveBeenCalled()
     rec.onAudioFrame({ audioPcm: big })
     rec.onAudioFrame({ audioPcm: big })
-    expect(onCap).toHaveBeenCalledTimes(1)
+    expect(onLimit).toHaveBeenCalledTimes(1)
+    expect(onLimit).toHaveBeenCalledWith('cap')
     const r = await rec.stopRecording()
-    expect(r!.capped).toBe(true)
+    expect(r!.limit).toBe('cap')
     expect(r!.pcm.length).toBe(MAX_RECORDING_BYTES)
   })
 
-  it('closes the mic when the app is disposed mid-recording', async () => {
+  it('signals a deadline when no audio arrives, so a stalled stream cannot keep the mic open', async () => {
+    vi.useFakeTimers()
+    const onLimit = vi.fn()
+    await rec.startRecording(onLimit)
+    await vi.advanceTimersByTimeAsync(rec.MAX_WALL_MS - 1)
+    expect(onLimit).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(onLimit).toHaveBeenCalledWith('deadline')
+  })
+
+  it('keeps retrying a close the host refused, and reports when it never succeeds', async () => {
+    await rec.startRecording(() => {})
+    audioControl.mockResolvedValue(false)
+    const r = await rec.stopRecording()
+    expect(r!.micClosed).toBe(false)
+    expect(audioControl.mock.calls.filter(c => c[0] === false).length).toBe(3)
+    expect(rec.micLeftOpen()).toBe(true)
+    // dispose retries, and this time the host confirms
+    audioControl.mockResolvedValue(true)
+    rec.disposeRecorder()
+    await tick()
+    expect(rec.micLeftOpen()).toBe(false)
+  })
+
+  it('treats a rejected close like a refused one and closes the leftover mic before the next start', async () => {
+    await rec.startRecording(() => {})
+    audioControl.mockRejectedValue(new Error('bridge down'))
+    expect((await rec.stopRecording())!.micClosed).toBe(false)
+    audioControl.mockReset()
+    audioControl.mockResolvedValue(true)
+    await rec.startRecording(() => {})
+    expect(audioControl.mock.calls.map(c => c[0])).toEqual([false, true])
+  })
+
+  it('undoes an open that completes after stop was requested', async () => {
+    const open = deferred<boolean>()
+    audioControl.mockImplementationOnce(() => open.promise)
+    const start = rec.startRecording(() => {})
+    const stop = rec.stopRecording()
+    open.resolve(true)
+    await expect(start).rejects.toThrow('cancelled')
+    expect((await stop)!.micClosed).toBe(true)
+    // the close was queued behind the open, never before it
+    expect(audioControl.mock.calls[0][0]).toBe(true)
+    expect(audioControl.mock.calls.slice(1).every(c => c[0] === false)).toBe(true)
+    expect(rec.micLeftOpen()).toBe(false)
+  })
+
+  it('closes the mic when the app is disposed mid-recording and accepts no new start', async () => {
     await rec.startRecording(() => {})
     rec.disposeRecorder()
+    await tick()
     expect(audioControl).toHaveBeenLastCalledWith(false, 'glasses')
     expect(rec.isRecording()).toBe(false)
+    await expect(rec.startRecording(() => {})).rejects.toThrow('disposed')
+  })
+
+  it('closes the mic when the app is disposed while the mic is still opening', async () => {
+    const open = deferred<boolean>()
+    audioControl.mockImplementationOnce(() => open.promise)
+    const start = rec.startRecording(() => {})
+    rec.disposeRecorder()
+    open.resolve(true)
+    await expect(start).rejects.toThrow('cancelled')
+    await tick()
+    expect(audioControl).toHaveBeenLastCalledWith(false, 'glasses')
+    expect(rec.micLeftOpen()).toBe(false)
+  })
+})
+
+describe('mic spike controller', () => {
+  const recording = (over: Partial<Recording> = {}): Recording => ({
+    pcm: frame(),
+    stats: computeStats({ chunkSizes: [3200], arrivals: [100], startedAt: 0, stoppedAt: 200, pcm: frame() }),
+    limit: null,
+    micClosed: true,
+    ...over,
+  })
+  const transcript = (text: string) => ({ text, audio_seconds: 0.1, elapsed_ms: 1000, model: 'm', vad: true })
+
+  function setup() {
+    const views: SpikeView[] = []
+    let onLimit: ((r: 'cap' | 'deadline') => void) | null = null
+    const deps = {
+      startRecording: vi.fn(async (cb: (r: 'cap' | 'deadline') => void) => { onLimit = cb }),
+      stopRecording: vi.fn(async (): Promise<Recording | null> => recording()),
+      recordedSeconds: () => ({ seconds: 1, events: 10 }),
+      transcribe: vi.fn(async (_pcm: Uint8Array, _o: { vad: boolean; signal?: AbortSignal }) => transcript('こんにちは')),
+      getVad: () => true,
+      render: (v: SpikeView) => void views.push({ ...v }),
+    }
+    const spike = createMicSpike(deps)
+    return { spike, deps, views, last: () => views[views.length - 1], limit: (r: 'cap' | 'deadline') => onLimit!(r) }
+  }
+
+  it('records, transcribes and returns to idle with the result still shown', async () => {
+    const { spike, deps, last } = setup()
+    spike.toggle()
+    await tick()
+    expect(spike.phase()).toBe('recording')
+    spike.toggle()
+    await tick()
+    expect(spike.phase()).toBe('idle')
+    expect(deps.transcribe).toHaveBeenCalledTimes(1)
+    expect(deps.transcribe.mock.calls[0][1].vad).toBe(true)
+    expect(last()).toMatchObject({ phase: 'idle' })
+    expect(last().text).toContain('「こんにちは」')
+  })
+
+  it('ignores the button while starting and while finishing', async () => {
+    const { spike, deps } = setup()
+    const open = deferred<void>()
+    deps.startRecording.mockImplementationOnce(() => open.promise)
+    spike.toggle()
+    spike.toggle()
+    expect(deps.startRecording).toHaveBeenCalledTimes(1)
+    open.resolve()
+    await tick()
+    const stop = deferred<Recording | null>()
+    deps.stopRecording.mockImplementationOnce(() => stop.promise)
+    spike.toggle()
+    spike.toggle()
+    expect(deps.stopRecording).toHaveBeenCalledTimes(1)
+    stop.resolve(recording())
+    await tick()
+    expect(spike.phase()).toBe('idle')
+  })
+
+  it('does not lose a limit that fires while the mic is still opening', async () => {
+    const { spike, deps, last } = setup()
+    const open = deferred<void>()
+    deps.startRecording.mockImplementationOnce(async cb => { cb('cap'); await open.promise })
+    deps.stopRecording.mockResolvedValueOnce(recording({ limit: 'cap' }))
+    spike.toggle()
+    await tick()
+    expect(deps.stopRecording).not.toHaveBeenCalled()
+    open.resolve()
+    await tick()
+    expect(deps.stopRecording).toHaveBeenCalledTimes(1)
+    expect(last().text).toContain('30 秒の上限で自動停止しました')
+  })
+
+  it('stops by itself when the limit fires during recording', async () => {
+    const { spike, deps, limit, last } = setup()
+    deps.stopRecording.mockResolvedValueOnce(recording({ limit: 'deadline', pcm: new Uint8Array(0) }))
+    spike.toggle()
+    await tick()
+    limit('deadline')
+    await tick()
+    expect(spike.phase()).toBe('idle')
+    expect(deps.transcribe).not.toHaveBeenCalled()
+    expect(last().text).toContain('時間切れ')
+  })
+
+  it('warns when the mic could not be closed', async () => {
+    const { spike, deps, last } = setup()
+    deps.stopRecording.mockResolvedValueOnce(recording({ micClosed: false }))
+    spike.toggle()
+    await tick()
+    spike.toggle()
+    await tick()
+    expect(last().text).toContain('マイクを閉じたことを確認できませんでした')
+  })
+
+  it('shows a failed start and a failed transcription, and recovers', async () => {
+    const { spike, deps, last } = setup()
+    deps.startRecording.mockRejectedValueOnce(new Error('拒否'))
+    spike.toggle()
+    await tick()
+    expect(last()).toMatchObject({ phase: 'idle', text: '開始失敗: 拒否' })
+    deps.transcribe.mockRejectedValueOnce(new Error('server error 502'))
+    spike.toggle()
+    await tick()
+    spike.toggle()
+    await tick()
+    expect(last().phase).toBe('idle')
+    expect(last().text).toContain('文字起こし失敗: server error 502')
+  })
+
+  it('discards the audio without sending when interrupted while recording', async () => {
+    const { spike, deps, last } = setup()
+    spike.toggle()
+    await tick()
+    spike.interrupt('スマホの画面が非表示になった')
+    await tick()
+    expect(deps.stopRecording).toHaveBeenCalledTimes(1)
+    expect(deps.transcribe).not.toHaveBeenCalled()
+    expect(last()).toMatchObject({ phase: 'idle' })
+    expect(last().text).toContain('録音を破棄しました')
+  })
+
+  it('discards when interrupted while the mic is still opening, and the late start does nothing', async () => {
+    const { spike, deps, last } = setup()
+    const open = deferred<void>()
+    deps.startRecording.mockImplementationOnce(() => open.promise)
+    spike.toggle()
+    spike.interrupt('グラスのアプリが背面に移った')
+    open.reject(new Error('cancelled'))
+    await tick()
+    expect(spike.phase()).toBe('idle')
+    expect(deps.transcribe).not.toHaveBeenCalled()
+    expect(last().text).toContain('録音を破棄しました')
+  })
+
+  it('lets the transcription finish when an interrupt arrives after capture has ended', async () => {
+    const { spike, deps } = setup()
+    const stop = deferred<Recording | null>()
+    spike.toggle()
+    await tick()
+    deps.stopRecording.mockImplementationOnce(() => stop.promise)
+    spike.toggle()
+    // "finishing" is past the point of capture; an interrupt here is a no-op and the result is still shown
+    spike.interrupt('x')
+    stop.resolve(recording())
+    await tick()
+    expect(deps.transcribe).toHaveBeenCalledTimes(1)
+  })
+
+  it('renders nothing and aborts the request after dispose', async () => {
+    const { spike, deps, views } = setup()
+    const pending = deferred<ReturnType<typeof transcript>>()
+    let signal: AbortSignal | undefined
+    deps.transcribe.mockImplementationOnce((_p, o) => { signal = o.signal; return pending.promise })
+    spike.toggle()
+    await tick()
+    spike.toggle()
+    await tick()
+    const before = views.length
+    spike.dispose()
+    expect(signal!.aborted).toBe(true)
+    pending.resolve(transcript('遅れて届いた'))
+    await tick()
+    expect(views.length).toBe(before)
+    spike.toggle()
+    expect(deps.startRecording).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not re-enable the UI when disposed while the mic is opening', async () => {
+    const { spike, deps, views } = setup()
+    const open = deferred<void>()
+    deps.startRecording.mockImplementationOnce(() => open.promise)
+    spike.toggle()
+    const before = views.length
+    spike.dispose()
+    open.resolve()
+    await tick()
+    expect(views.length).toBe(before)
+    expect(deps.stopRecording).not.toHaveBeenCalled()
   })
 })
