@@ -16,6 +16,10 @@ export const MIN_PCM_BYTES = Math.floor(BYTES_PER_SECOND * 0.3);
 export const MODEL = "@cf/openai/whisper-large-v3-turbo";
 const MAX_ATTEMPTS = 2;
 const RETRY_DELAY_MS = 300;
+/** Retry only failures that came back quickly. */
+const RETRY_WINDOW_MS = 5000;
+/** No model call may run past this point after the request started (the client gives up at 40 s). */
+const DEADLINE_MS = 30000;
 
 /** Wrap raw PCM in a 44-byte WAV (RIFF) header. */
 export function pcmToWav(pcm: Uint8Array, sampleRate = SAMPLE_RATE): Uint8Array {
@@ -61,28 +65,95 @@ export async function handleTranscription(request: Request, env: Env): Promise<R
   if (pcm.length < MIN_PCM_BYTES) return error(400, "audio_too_short");
   if (pcm.length % 2 !== 0) return error(400, "invalid_audio", "expected 16-bit samples");
 
-  const vad = new URL(request.url).searchParams.get("vad") === "1";
+  // Only calls that would reach the model count against the limits.
+  const release = limiter.acquire();
+  if (!release) return error(429, "rate_limited", "too many transcriptions; try again shortly");
+  try {
+    return await transcribe(pcm, new URL(request.url).searchParams.get("vad") === "1", env);
+  } finally {
+    release();
+  }
+}
+
+async function transcribe(pcm: Uint8Array, vad: boolean, env: Env): Promise<Response> {
   const audioSeconds = pcm.length / BYTES_PER_SECOND;
   const started = Date.now();
   const input = { audio: toBase64(pcmToWav(pcm)), task: "transcribe", language: "ja", vad_filter: vad };
-  let text = "";
-  // The model occasionally fails fast (seen once in ~10 production calls on 2026-12-12), so try twice.
+  // The model occasionally fails fast (seen once in ~10 production calls on 2026-12-12), so try twice, but only
+  // while the request is still young: a slow failure is not retried, and no attempt may run past the deadline.
   // A failed call returns no transcript, so the second attempt cannot produce a duplicate result.
   for (let attempt = 1; ; attempt++) {
     try {
-      const result = await env.AI.run(MODEL, input);
-      text = typeof result?.text === "string" ? result.text.trim() : "";
+      const result = await withDeadline(env.AI.run(MODEL, input), started + DEADLINE_MS - Date.now());
+      const text = typeof result?.text === "string" ? result.text.trim() : "";
       const elapsedMs = Date.now() - started;
       console.log(JSON.stringify({ event: "transcription", audio_seconds: audioSeconds, elapsed_ms: elapsedMs, vad, attempt, empty: text === "" }));
       return json({ text, audio_seconds: Number(audioSeconds.toFixed(2)), elapsed_ms: elapsedMs, model: MODEL, vad });
     } catch (e) {
-      // Never log audio or text; the provider's message is enough to diagnose.
-      console.log(JSON.stringify({ event: "transcription_failed", audio_seconds: audioSeconds, attempt, reason: (e as Error).message }));
-      if (attempt >= MAX_ATTEMPTS) return error(502, "transcription_failed");
+      const elapsedMs = Date.now() - started;
+      // Never log audio, text or the provider message (it could echo input); a name and a numeric code are enough.
+      console.log(JSON.stringify({ event: "transcription_failed", audio_seconds: audioSeconds, elapsed_ms: elapsedMs, attempt, ...describeError(e) }));
+      if (e instanceof DeadlineError) return error(504, "transcription_timeout");
+      if (attempt >= MAX_ATTEMPTS || elapsedMs > RETRY_WINDOW_MS) return error(502, "transcription_failed");
       await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
     }
   }
 }
+
+class DeadlineError extends Error {}
+
+function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new DeadlineError("deadline")), Math.max(ms, 0));
+    work.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
+
+/** Loggable facts about a failure: the error class and, if the message starts with one, a numeric provider code. */
+export function describeError(e: unknown): { error_name: string; error_code: string | null } {
+  const name = e instanceof Error && /^[A-Za-z]{1,40}$/.test(e.name) ? e.name : "unknown";
+  const message = e instanceof Error ? e.message : "";
+  const code = /^\D{0,40}?\b(\d{3,5})\b/.exec(message.slice(0, 60))?.[1] ?? null;
+  return { error_name: e instanceof DeadlineError ? "DeadlineError" : name, error_code: code };
+}
+
+/**
+ * Best-effort guard against a runaway or abusive client holding the device token. State lives in one isolate, so
+ * this bounds bursts, not the account total: Cloudflare may run several isolates, and each has its own counters.
+ * (The Workers AI free allocation is itself a hard daily cap on the Free plan.)
+ */
+export function createLimiter(opts: { maxConcurrent: number; maxPerWindow: number; windowMs: number; now?: () => number }) {
+  const now = opts.now ?? Date.now;
+  let inFlight = 0;
+  let recent: number[] = [];
+  return {
+    /** Returns a release function, or null when the call must be rejected. */
+    acquire(): (() => void) | null {
+      const t = now();
+      recent = recent.filter((x) => t - x < opts.windowMs);
+      if (inFlight >= opts.maxConcurrent || recent.length >= opts.maxPerWindow) return null;
+      inFlight++;
+      recent.push(t);
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        inFlight--;
+      };
+    },
+  };
+}
+
+const limiter = createLimiter({ maxConcurrent: 2, maxPerWindow: 20, windowMs: 60_000 });
 
 /** Read the body while enforcing the cap on actual bytes, not just on Content-Length. */
 async function readCapped(request: Request, max: number): Promise<Uint8Array | null> {

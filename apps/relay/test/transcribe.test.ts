@@ -2,7 +2,7 @@ import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import worker from "../src/index";
 import type { Env } from "../src/env";
-import { MAX_PCM_BYTES, pcmToWav, toBase64 } from "../src/transcribe";
+import { MAX_PCM_BYTES, createLimiter, describeError, pcmToWav, toBase64 } from "../src/transcribe";
 
 const AUTH = { authorization: "Bearer test-device-token", "content-type": "application/octet-stream" };
 
@@ -59,6 +59,44 @@ describe("wav helpers", () => {
     const decoded = Uint8Array.from(atob(toBase64(big)), (c) => c.charCodeAt(0));
     expect(decoded.length).toBe(big.length);
     expect(decoded[decoded.length - 1]).toBe(7);
+  });
+});
+
+describe("limiter", () => {
+  it("bounds concurrency and frees the slot exactly once per release", () => {
+    const l = createLimiter({ maxConcurrent: 2, maxPerWindow: 100, windowMs: 1000, now: () => 0 });
+    const a = l.acquire();
+    const b = l.acquire();
+    expect(a && b).toBeTruthy();
+    expect(l.acquire()).toBeNull();
+    a!();
+    a!();
+    expect(l.acquire()).toBeTruthy();
+    expect(l.acquire()).toBeNull();
+  });
+
+  it("bounds calls per window and recovers when the window slides", () => {
+    let t = 0;
+    const l = createLimiter({ maxConcurrent: 10, maxPerWindow: 3, windowMs: 1000, now: () => t });
+    for (let i = 0; i < 3; i++) l.acquire()!();
+    expect(l.acquire()).toBeNull();
+    t = 999;
+    expect(l.acquire()).toBeNull();
+    t = 1000;
+    expect(l.acquire()).toBeTruthy();
+  });
+});
+
+describe("describeError", () => {
+  it("keeps only the class name and a leading numeric code", () => {
+    const e = new Error("3040: Capacity temporarily exceeded for 今日の天気");
+    e.name = "InferenceUpstreamError";
+    expect(describeError(e)).toEqual({ error_name: "InferenceUpstreamError", error_code: "3040" });
+    expect(describeError(new Error("transcript was: 秘密の予定 12345678"))).toEqual({ error_name: "Error", error_code: null });
+    expect(describeError("boom")).toEqual({ error_name: "unknown", error_code: null });
+    const odd = new Error("x");
+    odd.name = "has spaces and 秘密";
+    expect(describeError(odd).error_name).toBe("unknown");
   });
 });
 
@@ -139,6 +177,43 @@ describe("POST /v1/transcriptions", () => {
     expect(res.status).toBe(502);
     expect(JSON.stringify(await res.json())).not.toContain("capacity");
     expect(calls.length).toBe(2);
+  });
+
+  it("never writes the provider message to the log", async () => {
+    const lines: string[] = [];
+    const original = console.log;
+    console.log = (...args: unknown[]) => void lines.push(args.join(" "));
+    try {
+      const { env: e } = fakeEnv(() => {
+        throw new Error("5001: failed on transcript 秘密の予定");
+      });
+      await post(e, tone());
+    } finally {
+      console.log = original;
+    }
+    const failed = lines.filter((l) => l.includes("transcription_failed"));
+    expect(failed.length).toBe(2);
+    expect(failed.join("")).not.toContain("秘密");
+    expect(failed.join("")).toContain("\"error_code\":\"5001\"");
+  });
+
+  it("rejects a third concurrent call with 429 and recovers afterwards", async () => {
+    let unblock!: () => void;
+    const gate = new Promise<void>((resolve) => (unblock = resolve));
+    const { env: e, calls } = fakeEnv(async () => {
+      await gate;
+      return { text: "ok" };
+    });
+    const first = post(e, tone());
+    const second = post(e, tone());
+    while (calls.length < 2) await new Promise((resolve) => setTimeout(resolve, 5));
+    const third = await post(e, tone());
+    expect(third.status).toBe(429);
+    expect(calls.length).toBe(2);
+    unblock();
+    expect((await first).status).toBe(200);
+    expect((await second).status).toBe(200);
+    expect((await post(e, tone())).status).toBe(200);
   });
 
   it("only accepts POST", async () => {
