@@ -58,6 +58,15 @@ interface VoiceAttempt {
   abort: AbortController | null
 }
 let voice: VoiceAttempt | null = null
+/**
+ * The host refused to close the mic and audio kept arriving. Shown in the header of every screen until a later
+ * close or open succeeds, so the wearer knows even when the attempt went on to the confirm screen or was cancelled.
+ */
+let micStuckOpen = false
+/** A tap on the confirm screen waiting to see whether it is the first half of a double tap. */
+let confirmTap: ReturnType<typeof setTimeout> | null = null
+/** If the host reports CLICK before DOUBLE_CLICK, "discard" must not send first. Unverified on the device. */
+const CONFIRM_TAP_DELAY_MS = 350
 
 // ---------- diagnostics (mirrored on the phone screen, so one screenshot explains a device test) ----------
 
@@ -125,7 +134,7 @@ export async function initGlasses(evenBridge: EvenAppBridge): Promise<void> {
   bridge = evenBridge
   disposed = false
   screen = initialScreen()
-  const payload = buildScreen(headerFor(screen), bodyLines(), footer())
+  const payload = buildScreen(header(), bodyLines(), footer())
   await bridge.createStartUpPageContainer(
     new CreateStartUpPageContainer({ containerTotalNum: CONTAINER_TOTAL, textObject: payload }),
   )
@@ -173,10 +182,19 @@ export function refresh(): void {
   } else render()
 }
 
-/** The phone-side settings were saved: a voice attempt in progress must not continue under new settings. */
-export function settingsChanged(): void {
+/**
+ * Call synchronously BEFORE the settings are written: the store updates its in-memory copy at once, so a voice
+ * attempt still in flight would otherwise transcribe or send under the new URL and token.
+ */
+export function beforeSettingsChange(): void {
   if (disposed) return
   if (inVoiceFlow()) cancelVoice('設定を変更したため、音声入力をやめました')
+}
+
+/** The phone-side settings were saved. */
+export function settingsChanged(): void {
+  if (disposed) return
+  beforeSettingsChange()
   refresh()
 }
 
@@ -184,6 +202,19 @@ export function settingsChanged(): void {
 export function leftForeground(): void {
   if (disposed) return
   if (inVoiceFlow()) cancelVoice('アプリが背面に移ったため、音声入力をやめました')
+}
+
+function header(): string {
+  return micStuckOpen ? `${headerFor(screen)}  ⚠マイク未停止` : headerFor(screen)
+}
+
+function noteMicClose(result: 'host' | 'quiet' | 'streaming' | undefined): void {
+  if (result === undefined) return
+  const stuck = result === 'streaming'
+  if (stuck === micStuckOpen) return
+  micStuckOpen = stuck
+  if (stuck) reportVoice('⚠ マイクを閉じられませんでした（音声が届き続けています）')
+  if (!disposed && screen.kind !== 'recording') render()
 }
 
 function footer(): string {
@@ -216,7 +247,8 @@ function bodyLines(): string[] {
 // Rebuilds are serialized (navigateven idiom): overlapping BLE writes could apply out of order.
 let renderInFlight = false
 let renderDirty = false
-let renderWaiters: Array<() => void> = []
+let lastRenderOk = true
+let renderWaiters: Array<(ok: boolean) => void> = []
 
 function render(): void {
   if (renderInFlight) {
@@ -226,9 +258,9 @@ function render(): void {
   void renderLoop()
 }
 
-/** Resolves once the display shows the current screen (or immediately when nothing is being drawn). */
-function rendered(): Promise<void> {
-  if (!renderInFlight) return Promise.resolve()
+/** Resolves once the pending draw has finished, with whether the display accepted the current screen. */
+function rendered(): Promise<boolean> {
+  if (!renderInFlight) return Promise.resolve(lastRenderOk)
   return new Promise(resolve => renderWaiters.push(resolve))
 }
 
@@ -238,13 +270,15 @@ async function renderLoop(): Promise<void> {
   try {
     do {
       renderDirty = false
-      const payload = buildScreen(headerFor(screen), bodyLines(), footer())
+      const payload = buildScreen(header(), bodyLines(), footer())
       try {
         const ok = await bridge.rebuildPageContainer(
           new RebuildPageContainer({ containerTotalNum: CONTAINER_TOTAL, textObject: payload }),
         )
+        lastRenderOk = ok !== false
         if (ok === false) console.error('rebuildPageContainer returned false')
       } catch (err) {
+        lastRenderOk = false
         console.error('rebuildPageContainer failed', err)
       }
     } while (renderDirty && !disposed)
@@ -252,7 +286,7 @@ async function renderLoop(): Promise<void> {
     renderInFlight = false
     const waiters = renderWaiters
     renderWaiters = []
-    for (const resolve of waiters) resolve()
+    for (const resolve of waiters) resolve(lastRenderOk)
   }
 }
 
@@ -269,10 +303,19 @@ async function startVoice(): Promise<void> {
   voice = attempt
   setScreen({ kind: 'recording', startedAt: Date.now() })
   // Draw "recording" before the mic opens, so the display is not rewritten while audio is streaming.
-  await rendered()
+  // If the display did not take it, the wearer would not know the mic is on: do not open it.
+  const shown = await rendered()
   if (stale(gen) || voice !== attempt) return
+  if (!shown) {
+    voice = null
+    reportVoice('開始せず: 録音中の画面を表示できませんでした')
+    setScreen({ kind: 'idle', notice: '画面を更新できなかったため\n録音を始めませんでした' })
+    return
+  }
   try {
     await startRecording(reason => onVoiceLimit(attempt, reason), VOICE_OWNER)
+    // The recorder closes a leftover mic before it opens, so a successful start clears the warning.
+    micStuckOpen = false
   } catch (e) {
     if (stale(gen) || voice !== attempt) return
     voice = null
@@ -319,6 +362,7 @@ async function finishVoice(attempt: VoiceAttempt): Promise<void> {
     backToIdle('録音できませんでした')
     return
   }
+  noteMicClose(rec.micClose)
   const closeNote =
     rec.micClose === 'host' ? 'マイク停止: ホストが成功を返しました'
     : rec.micClose === 'quiet' ? 'マイク停止: 未確認（音声は届いていません）'
@@ -357,6 +401,23 @@ async function finishVoice(attempt: VoiceAttempt): Promise<void> {
   setScreen({ kind: 'confirm', text: text.slice(0, MAX_QUESTION_LENGTH), choice: 'send' })
 }
 
+function clearConfirmTap(): void {
+  if (confirmTap !== null) clearTimeout(confirmTap)
+  confirmTap = null
+}
+
+/** Confirm screen tap: decide after a short wait, so a double tap that the host reports as CLICK + DOUBLE discards. */
+function scheduleConfirmDecision(): void {
+  if (confirmTap !== null) return
+  const gen = generation
+  confirmTap = setTimeout(() => {
+    confirmTap = null
+    if (stale(gen) || screen.kind !== 'confirm' || busy) return
+    if (screen.choice === 'send') void sendQuestion(screen.text)
+    else void startVoice()
+  }, CONFIRM_TAP_DELAY_MS)
+}
+
 /** Drops the voice attempt without touching the screen. The mic close keeps running in the recorder. */
 function abandonVoice(): void {
   const attempt = voice
@@ -365,12 +426,14 @@ function abandonVoice(): void {
   generation++
   attempt.abort?.abort()
   // Owner-scoped: this can only stop a recording this flow started, never the phone-screen test's.
-  void stopRecording(VOICE_OWNER)
+  // The result is not dropped: a mic that would not close is shown on the glasses even after a cancel.
+  void stopRecording(VOICE_OWNER).then(rec => noteMicClose(rec?.micClose), () => {})
 }
 
 /** Ends recording / transcribing / confirm without sending anything. The recognized text is forgotten. */
 function cancelVoice(notice: string): void {
   if (!voice && !inVoiceFlow()) return
+  clearConfirmTap()
   if (voice) abandonVoice()
   else generation++
   setScreen({ kind: 'idle', notice })
@@ -588,10 +651,10 @@ export function handleInput(eventType: OsEventTypeList): void {
       break
     case 'confirm':
       if (busy) break
-      if (input === 'up' || input === 'down') setScreen({ ...screen, choice: toggleChoice(screen.choice) })
-      else if (input === 'double') cancelVoice('送信をやめました')
-      else if (screen.choice === 'send') void sendQuestion(screen.text)
-      else void startVoice()
+      if (input === 'double') cancelVoice('送信をやめました')
+      else if (confirmTap !== null) break // a tap is being decided; ignore everything but the double tap
+      else if (input === 'up' || input === 'down') setScreen({ ...screen, choice: toggleChoice(screen.choice) })
+      else scheduleConfirmDecision()
       break
     case 'sending':
       break
@@ -636,6 +699,7 @@ export function handleInput(eventType: OsEventTypeList): void {
 }
 
 export function dispose(): void {
+  clearConfirmTap()
   abandonVoice()
   disposed = true
   generation++

@@ -2,7 +2,7 @@ import { transcribe, whoami } from '../api/relay.ts'
 import { recordedSeconds, startRecording, stopRecording } from '../audio/recorder.ts'
 import { createMicSpike, type MicSpike, type SpikePhase } from '../audio/spike.ts'
 import { getSettings, saveSettings, DEFAULT_BASE_URL, DEFAULT_FIXED_TEXT } from '../store/settings.ts'
-import { onDiagnostics, onScreenChange, settingsChanged } from '../glasses/app.ts'
+import { beforeSettingsChange, onDiagnostics, onScreenChange, settingsChanged } from '../glasses/app.ts'
 import type { Screen } from '../glasses/state.ts'
 
 function escapeHtml(str: string): string {
@@ -89,6 +89,8 @@ export function mountPhoneUI(root: HTMLElement): void {
   })
 
   $('#btn-save').addEventListener('click', async () => {
+    // Before the first await: the store changes its in-memory settings immediately.
+    beforeSettingsChange()
     await saveSettings({
       baseUrl: $<HTMLInputElement>('#base-url').value.trim() || DEFAULT_BASE_URL,
       deviceToken: $<HTMLInputElement>('#device-token').value.trim(),

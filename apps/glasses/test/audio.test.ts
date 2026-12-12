@@ -277,6 +277,20 @@ describe('recorder', () => {
     expect(rec.micMaybeLeftOpen()).toBe(false)
   })
 
+  it('lets only the owner stop a recording', async () => {
+    await rec.startRecording(() => {}, 'glasses')
+    rec.onAudioFrame({ audioPcm: frame() })
+    const calls = audioControl.mock.calls.length
+    expect(await rec.stopRecording('phone-spike')).toBeNull()
+    expect(audioControl.mock.calls.length).toBe(calls) // the mic was not touched
+    expect(rec.isRecording()).toBe(true)
+    expect(rec.recordedSeconds('phone-spike')).toEqual({ seconds: 0, events: 0 })
+    await expect(rec.startRecording(() => {}, 'phone-spike')).rejects.toThrow('already recording')
+    expect(rec.isRecording()).toBe(true)
+    const r = await rec.stopRecording('glasses')
+    expect(r!.stats.events).toBe(1)
+  })
+
   it('never opens the mic when stop is requested before the open has begun', async () => {
     const start = rec.startRecording(() => {})
     const stop = rec.stopRecording()
