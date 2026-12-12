@@ -4,7 +4,7 @@ import { timingSafeEqual } from "./crypto";
 import { createBotAdapter, DispatchError } from "./bot/adapter";
 import { handleTranscription } from "./transcribe";
 import { handleComparison } from "./compare";
-import { abandon, createRequest, findById, markDispatched, markDispatchFailed, storeResult, toPublic } from "./requests";
+import { abandon, createRequest, findById, markDispatched, markDispatchFailed, storeProgress, storeResult, toPublic } from "./requests";
 
 const MAX_TEXT_LENGTH = 2000;
 
@@ -16,7 +16,8 @@ export default {
     if (request.method === "GET" && path === "/healthz") return json({ ok: true });
 
     // Bot -> relay result delivery. Auth: per-request token, never request_id alone. No CORS: not called from a browser.
-    if (request.method === "POST" && path === "/v1/bot-results") return handleBotResult(request, env);
+    if (request.method === "POST" && path === "/v1/bot-results") return handleBotPost(request, env, "results");
+    if (request.method === "POST" && path === "/v1/bot-progress") return handleBotPost(request, env, "progress");
 
     // Client (G2 app / PC) endpoints. Auth: device token. CORS for the WebView origin.
     const cors = corsHeaders(request, env.ALLOWED_ORIGINS);
@@ -87,6 +88,7 @@ async function handleCreateRequest(request: Request, env: Env): Promise<Response
       requestId: row.id,
       text: row.text,
       resultUrl: env.RESULT_URL,
+      progressUrl: progressUrlFor(env.RESULT_URL),
       resultToken,
     });
     if (outcome.kind === "sent") await markDispatched(env, row.id, outcome.externalRunRef ?? null);
@@ -94,7 +96,7 @@ async function handleCreateRequest(request: Request, env: Env): Promise<Response
     const pub = toPublic(fresh ?? row);
     // Verification-only: in manual mode the operator hands the token to the Bot by hand.
     // Never enable BOT_ADAPTER=manual on a deployed Worker (see wrangler.jsonc env.production).
-    const extra = outcome.kind === "manual" ? { manual_dispatch: { result_url: env.RESULT_URL, result_token: resultToken } } : {};
+    const extra = outcome.kind === "manual" ? { manual_dispatch: { result_url: env.RESULT_URL, progress_url: progressUrlFor(env.RESULT_URL), result_token: resultToken } } : {};
     return json({ ...pub, ...extra }, 202);
   } catch (e) {
     // "no": certainly not delivered -> failed (slot freed). "unknown": may have been delivered -> delivery_unknown,
@@ -124,27 +126,90 @@ async function handleAbandon(env: Env, id: string): Promise<Response> {
 interface ResultBody {
   request_id?: unknown;
   answer?: unknown;
+  status?: unknown;
+  message?: unknown;
+  partial_answer?: unknown;
 }
 
-async function handleBotResult(request: Request, env: Env): Promise<Response> {
+const MAX_PROGRESS_MESSAGE_LENGTH = 500;
+const MAX_PARTIAL_ANSWER_LENGTH = 20000;
+const DEFAULT_PROGRESS_MESSAGE = "処理中です";
+
+/**
+ * Bot -> relay. Two kinds of post, both authenticated by the per-request result token:
+ * - final (POST /v1/bot-results, `status` absent or "final"): { request_id, answer }. Completes the request.
+ * - progress (POST /v1/bot-progress, or /v1/bot-results with status "progress"): { request_id, message,
+ *   partial_answer? }. Keeps the request open and shows the wearer what is happening.
+ * A `status` the relay does not know is rejected rather than guessed: treating a mistyped interim post as final
+ * would store "still checking" as the answer and then refuse the real one.
+ */
+async function handleBotPost(request: Request, env: Env, endpoint: "results" | "progress"): Promise<Response> {
   const token = bearer(request);
   if (!token) return error(401, "unauthorized");
   const body = await readJson<ResultBody>(request);
   if (!body) return error(400, "invalid_json");
   const requestId = typeof body.request_id === "string" ? body.request_id : "";
-  const answer = typeof body.answer === "string" ? body.answer : "";
-  if (!requestId || !answer) return error(400, "missing_field");
+  if (!requestId) return error(400, "missing_field");
 
+  let kind: "final" | "progress";
+  if (endpoint === "progress") {
+    if (body.status !== undefined && body.status !== "progress") return error(400, "invalid_status", "this URL only accepts progress updates");
+    kind = "progress";
+  } else if (body.status === undefined || body.status === "final") kind = "final";
+  else if (body.status === "progress") kind = "progress";
+  else return error(400, "invalid_status", 'status must be "final" or "progress"');
+
+  if (kind === "progress") {
+    if (body.message !== undefined && typeof body.message !== "string") return error(400, "invalid_field", "message must be a string");
+    // On the results URL an interim post may carry its partial answer in "answer".
+    const rawPartial = body.partial_answer ?? (endpoint === "results" ? body.answer : undefined);
+    if (rawPartial !== undefined && rawPartial !== null && typeof rawPartial !== "string") return error(400, "invalid_field", "partial_answer must be a string");
+    const message = (typeof body.message === "string" ? body.message.trim() : "") || DEFAULT_PROGRESS_MESSAGE;
+    const partial = typeof rawPartial === "string" && rawPartial.trim() !== "" ? rawPartial : null;
+    if (message.length > MAX_PROGRESS_MESSAGE_LENGTH) return error(400, "message_too_long");
+    if (partial !== null && partial.length > MAX_PARTIAL_ANSWER_LENGTH) return error(400, "partial_answer_too_long");
+
+    const { outcome, seq } = await storeProgress(env, token, requestId, message, partial);
+    console.log(JSON.stringify({ event: "bot_result", kind, request_id: requestId, outcome, seq }));
+    switch (outcome) {
+      case "stored":
+        return json({ ok: true, request_id: requestId, kind, seq }, 200);
+      case "duplicate":
+        return json({ ok: true, request_id: requestId, kind, seq, duplicate: true }, 200);
+      case "unauthorized":
+        return error(401, "unauthorized");
+      case "completed":
+        return error(409, "result_already_stored", "the final answer has already been stored");
+      case "not_active":
+        return error(409, "request_not_active", "the request was abandoned or has failed");
+      case "limit":
+        return error(409, "too_many_updates", "send the final answer instead");
+    }
+  }
+
+  const answer = typeof body.answer === "string" ? body.answer : "";
+  if (!answer) return error(400, "missing_field");
   const outcome = await storeResult(env, token, requestId, answer);
-  console.log(JSON.stringify({ event: "bot_result", request_id: requestId, outcome }));
+  console.log(JSON.stringify({ event: "bot_result", kind, request_id: requestId, outcome }));
   switch (outcome) {
     case "stored":
-      return json({ ok: true, request_id: requestId }, 200);
+      return json({ ok: true, request_id: requestId, kind }, 200);
     case "duplicate":
-      return json({ ok: true, request_id: requestId, duplicate: true }, 200);
+      return json({ ok: true, request_id: requestId, kind, duplicate: true }, 200);
     case "conflict":
       return error(409, "result_already_stored");
     case "unauthorized":
       return error(401, "unauthorized");
+  }
+}
+
+/** Where the Bot posts interim updates: the same place as the result URL, one path over. */
+export function progressUrlFor(resultUrl: string): string {
+  try {
+    const u = new URL(resultUrl);
+    u.pathname = "/v1/bot-progress";
+    return u.toString();
+  } catch {
+    return "";
   }
 }

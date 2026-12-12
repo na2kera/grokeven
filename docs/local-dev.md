@@ -57,6 +57,7 @@ node scripts/send-to-routine.mjs "今日の東京の天気は？" test-001
 | POST /v1/transcriptions/compare?only=id,id | Bearer DEVICE_TOKEN | 実験用。同じ PCM を 5 つの設定（turbo-vad, turbo, turbo-hint, whisper, nova-3）に順番に通し、`{audio_seconds, hint, pricing, rows:[{id,label,model,text,elapsed_ms,usd,error}]}` を返す。保存なし |
 | GET /v1/whoami | Bearer DEVICE_TOKEN | 診断。WebView の Origin と User-Agent を返す |
 | POST /v1/bot-results | Bearer 依頼ごとの result_token | Bot からの回答投稿 `{request_id, answer}`。同一回答の再送は 200、異なる回答は 409 |
+| POST /v1/bot-progress | Bearer 依頼ごとの result_token | Bot からの途中経過 `{request_id, message, partial_answer?}`。依頼は完了せず `processing` になる。同じ内容の再送は 200（重複）、完了後は 409。`GET /v1/requests/{id}` の `progress: {seq, message, partial_answer, at}` に最新の 1 件が出る |
 
 ## Even Hub への導入（実機）
 

@@ -20,7 +20,8 @@
   "vars": {
     "BOT_ADAPTER": "manual",
     "OWNER_ID": "owner-1",
-    "RESULT_TOKEN_TTL_SECONDS": "1800",
+    // Two hours: the Bot may hand a question to another bot and post the final answer many minutes later.
+    "RESULT_TOKEN_TTL_SECONDS": "7200",
     "ALLOWED_ORIGINS": ""
   },
   "env": {
@@ -32,7 +33,7 @@
       "vars": {
         "BOT_ADAPTER": "routine-webhook",
         "OWNER_ID": "owner-1",
-        "RESULT_TOKEN_TTL_SECONDS": "1800",
+        "RESULT_TOKEN_TTL_SECONDS": "7200",
         // The device WebView origin is http://127.0.0.1:<port> with a port chosen by the Even app (seen 2026-12-11),
         // so it cannot be pinned. "*" is kept on purpose: auth is a bearer token, never cookies (docs/local-dev.md).
         "ALLOWED_ORIGINS": "*"

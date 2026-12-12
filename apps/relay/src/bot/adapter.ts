@@ -8,6 +8,8 @@ export interface DispatchInput {
   requestId: string;
   text: string;
   resultUrl: string;
+  /** Where interim updates go (same host and token as resultUrl). */
+  progressUrl: string;
   resultToken: string;
 }
 
@@ -52,7 +54,8 @@ class ManualAdapter implements BotAdapter {
  * Posts to a Grok Bot routine webhook URL.
  * The auth scheme (where the secret key goes) is NOT yet verified; see docs/phase0-research.md.
  * The secret goes in ROUTINE_WEBHOOK_AUTH_HEADER (default "Authorization", sent as "Bearer <secret>").
- * Payload is what the routine was instructed to read: { text, request_id, result_url, result_token }.
+ * Payload is what the routine was instructed to read: { text, request_id, result_url, result_token }, plus
+ * progress_url for interim updates (a routine that does not know it simply ignores the field).
  */
 class RoutineWebhookAdapter implements BotAdapter {
   constructor(private env: Env) {}
@@ -71,6 +74,7 @@ class RoutineWebhookAdapter implements BotAdapter {
           text: input.text,
           request_id: input.requestId,
           result_url: input.resultUrl,
+          progress_url: input.progressUrl,
           result_token: input.resultToken,
         }),
       });

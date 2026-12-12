@@ -26,7 +26,23 @@ export interface RequestRow {
   result_received_at: string | null;
   created_at: string;
   updated_at: string;
+  // Latest interim update, present when the row was read through SELECT_REQUEST (joined).
+  progress_seq?: number | null;
+  progress_message?: string | null;
+  progress_partial?: string | null;
+  progress_at?: string | null;
 }
+
+/** Statuses in which the Bot may still post interim updates. */
+const PROGRESS_STATUSES = "('accepted', 'processing', 'delivery_unknown')";
+export const MAX_PROGRESS_UPDATES = 50;
+
+/** Every read of a request carries its latest interim update, so all responses have the same shape. */
+const SELECT_REQUEST = `SELECT r.*, u.seq AS progress_seq, u.message AS progress_message,
+    u.partial_answer AS progress_partial, u.created_at AS progress_at
+  FROM requests r
+  LEFT JOIN request_updates u
+    ON u.request_id = r.id AND u.seq = (SELECT MAX(seq) FROM request_updates WHERE request_id = r.id)`;
 
 export function toPublic(r: RequestRow) {
   return {
@@ -36,6 +52,12 @@ export function toPublic(r: RequestRow) {
     text: r.text,
     status: r.status,
     answer: r.answer,
+    // The latest interim update from the Bot, or null. `seq` grows by one per update; `at` is when the relay
+    // accepted it. It stays after completion as a record; `answer` is always the final answer only.
+    progress:
+      r.progress_seq != null
+        ? { seq: r.progress_seq, message: r.progress_message ?? "", partial_answer: r.progress_partial ?? null, at: r.progress_at ?? null }
+        : null,
     error: r.error_code,
     result_token_expires_at: r.result_token_expires_at,
     created_at: r.created_at,
@@ -44,13 +66,13 @@ export function toPublic(r: RequestRow) {
 }
 
 export async function findByClientRequestId(env: Env, ownerId: string, clientRequestId: string) {
-  return env.DB.prepare("SELECT * FROM requests WHERE owner_id = ? AND client_request_id = ?")
+  return env.DB.prepare(`${SELECT_REQUEST} WHERE r.owner_id = ? AND r.client_request_id = ?`)
     .bind(ownerId, clientRequestId)
     .first<RequestRow>();
 }
 
 export async function findById(env: Env, ownerId: string, id: string) {
-  return env.DB.prepare("SELECT * FROM requests WHERE owner_id = ? AND id = ?").bind(ownerId, id).first<RequestRow>();
+  return env.DB.prepare(`${SELECT_REQUEST} WHERE r.owner_id = ? AND r.id = ?`).bind(ownerId, id).first<RequestRow>();
 }
 
 export type CreateOutcome =
@@ -178,4 +200,74 @@ export async function storeResult(env: Env, token: string, requestId: string, an
     .first<{ answer: string | null; result_received_at: string | null }>();
   if (!again?.result_received_at) return "unauthorized";
   return again.answer === answer ? "duplicate" : "conflict";
+}
+
+export type ProgressOutcome = "stored" | "duplicate" | "unauthorized" | "completed" | "not_active" | "limit";
+
+/**
+ * Store an interim update from the Bot. Same auth as the final result: the per-request token.
+ *
+ * Everything that decides whether the row may be written (token, expiry, no final answer yet, an active status,
+ * the cap, not a repeat of the latest update) and the sequence number are evaluated inside ONE INSERT ... SELECT,
+ * so two posts arriving together cannot both pass a check or take the same number. The status change rides in
+ * the same batch and only applies to a request that is still open, so it can never reopen a finished one.
+ *
+ * - `message` replaces the previous status line; `partialAnswer` replaces the previous partial answer, or is
+ *   carried forward when null (a later "still checking" must not erase what was already answered).
+ * - A repeat of the latest update (the routine retries once on failure) writes nothing and reports "duplicate".
+ * - A first update also proves the webhook was delivered: delivery_unknown becomes processing and its error clears.
+ */
+export async function storeProgress(
+  env: Env,
+  token: string,
+  requestId: string,
+  message: string,
+  partialAnswer: string | null,
+): Promise<{ outcome: ProgressOutcome; seq: number | null }> {
+  const hash = await sha256Hex(token);
+  const nowIso = new Date().toISOString();
+  const updateId = crypto.randomUUID();
+  const latest = "(SELECT MAX(seq) FROM request_updates WHERE request_id = r.id)";
+  const insert = env.DB.prepare(
+    `INSERT INTO request_updates (id, request_id, seq, message, partial_answer, created_at)
+     SELECT ?1, r.id, COALESCE(${latest}, 0) + 1, ?2,
+            COALESCE(?3, (SELECT partial_answer FROM request_updates WHERE request_id = r.id AND seq = ${latest})),
+            ?4
+     FROM requests r
+     WHERE r.id = ?5 AND r.result_token_hash = ?6 AND r.result_token_expires_at > ?4
+       AND r.result_received_at IS NULL
+       AND r.status IN ${PROGRESS_STATUSES}
+       AND (SELECT COUNT(*) FROM request_updates WHERE request_id = r.id) < ?7
+       AND NOT EXISTS (
+         SELECT 1 FROM request_updates l
+         WHERE l.request_id = r.id AND l.seq = ${latest}
+           AND l.message = ?2 AND (?3 IS NULL OR l.partial_answer IS ?3)
+       )`,
+  ).bind(updateId, message, partialAnswer, nowIso, requestId, hash, MAX_PROGRESS_UPDATES);
+  const markProcessing = env.DB.prepare(
+    `UPDATE requests SET status = 'processing', error_code = NULL, updated_at = ?1
+     WHERE id = ?2 AND result_token_hash = ?3 AND result_received_at IS NULL
+       AND status IN ('accepted', 'delivery_unknown')
+       AND EXISTS (SELECT 1 FROM request_updates WHERE id = ?4)`,
+  ).bind(nowIso, requestId, hash, updateId);
+  const [inserted] = await env.DB.batch([insert, markProcessing]);
+
+  if (inserted.meta.changes === 1) {
+    const row = await env.DB.prepare("SELECT seq FROM request_updates WHERE id = ?").bind(updateId).first<{ seq: number }>();
+    return { outcome: "stored", seq: row?.seq ?? null };
+  }
+  // Nothing was written: say why, in the same order the conditions are meant to be read.
+  const req = await env.DB.prepare("SELECT status, result_received_at, result_token_expires_at FROM requests WHERE id = ? AND result_token_hash = ?")
+    .bind(requestId, hash)
+    .first<Pick<RequestRow, "status" | "result_received_at" | "result_token_expires_at">>();
+  if (!req || req.result_token_expires_at <= nowIso) return { outcome: "unauthorized", seq: null };
+  if (req.result_received_at) return { outcome: "completed", seq: null };
+  if (!["accepted", "processing", "delivery_unknown"].includes(req.status)) return { outcome: "not_active", seq: null };
+  const last = await env.DB.prepare("SELECT seq, message, partial_answer FROM request_updates WHERE request_id = ? ORDER BY seq DESC LIMIT 1")
+    .bind(requestId)
+    .first<{ seq: number; message: string; partial_answer: string | null }>();
+  if (last && last.message === message && (partialAnswer === null || last.partial_answer === partialAnswer)) {
+    return { outcome: "duplicate", seq: last.seq };
+  }
+  return { outcome: "limit", seq: last?.seq ?? null };
 }
