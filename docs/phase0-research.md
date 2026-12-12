@@ -209,3 +209,10 @@ Even Hub シミュレーター（v0.9.5、automation API）で `apps/glasses` �
 - シミュレーターで再検証: 待機 → タップ → 送信済み → 回答（ok-v4）。待機中の追加タップは無視される
 - 実機未検証。`apps/glasses/grokeven.ehpk`（git 管理外）を Even アプリに入れて確認する手順は docs/local-dev.md
 - 未決: app.json の `name`（現在 "Bot Relay"）、実機 Origin 確定後の `ALLOWED_ORIGINS` 絞り込み
+
+## 実機確認（2026-12-12、iPhone + G2）
+
+- Even Hub（hub.evenrealities.com）に `.ehpk` をアップロードしてプロジェクト「Bot Relay」を作成し、Even アプリの Private builds からインストール。
+- スマホ側画面で端末トークンを保存、「接続テスト」OK。Origin は `http://127.0.0.1:<ポート>`、UA は iPhone OS 18_7 の WebKit。本番 CORS は `*` のまま維持（決定理由は local-dev.md）。
+- グラス側: タップ → 送信 → 待機 → 回答表示まで成功。2 回タップの中断・終了も成功。
+- 未確認: スワイプのページ送り（回答が短く 1 ページに収まったため）。固定文を長い回答を求める文に変えて再確認する。
