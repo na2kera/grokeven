@@ -1234,4 +1234,54 @@ describe('interim updates', () => {
     expect(getScreen()).toMatchObject({ kind: 'waiting', progress: { seq: 1 }, timedOut: false })
     expect(sdk.rebuild.mock.calls.length).toBe(draws)
   })
+
+  it('redraws the same update when the last draw failed, and when the app returns to the foreground', async () => {
+    relay.getRequest.mockResolvedValue(working(1, '確認中', '途中の答え'))
+    await sendVoiceQuestion()
+    sdk.rebuild.mockResolvedValueOnce(false) // the draw of the interim view is refused by the display
+    await vi.advanceTimersByTimeAsync(2100)
+    const afterFailed = sdk.rebuild.mock.calls.length
+    await vi.advanceTimersByTimeAsync(2100) // same seq again: must be drawn this time
+    expect(sdk.rebuild.mock.calls.length).toBe(afterFailed + 1)
+    expect(bodyNow()).toContain('途中の答え')
+    await vi.advanceTimersByTimeAsync(6000) // now in step: no more redraws
+    const steady = sdk.rebuild.mock.calls.length
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(sdk.rebuild.mock.calls.length).toBe(steady)
+    app.refresh() // back in the foreground: the display may have been taken over meanwhile
+    await flush()
+    expect(sdk.rebuild.mock.calls.length).toBe(steady + 1)
+    expect(headerNow()).toBe('途中経過  1/1')
+  })
+
+  it('a clock set back does not undo the timeout: plain waiting', async () => {
+    relay.getRequest.mockResolvedValue(req())
+    await sendVoiceQuestion()
+    await vi.advanceTimersByTimeAsync(125_000)
+    expect(getScreen()).toMatchObject({ timedOut: true })
+    vi.setSystemTime(Date.now() - 90_000)
+    const calls = relay.getRequest.mock.calls.length
+    handleInput(CLICK) // re-check
+    await flush()
+    expect(relay.getRequest.mock.calls.length).toBe(calls + 1)
+    expect(getScreen()).toMatchObject({ timedOut: true })
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(relay.getRequest.mock.calls.length).toBe(calls + 1) // automatic checking did not restart
+  })
+
+  it('a clock set back does not undo the timeout: with an interim update, until a newer one arrives', async () => {
+    relay.getRequest.mockResolvedValue(working(1, '確認中'))
+    await sendVoiceQuestion()
+    await vi.advanceTimersByTimeAsync(2100)
+    await vi.advanceTimersByTimeAsync(620_000)
+    expect(getScreen()).toMatchObject({ timedOut: true })
+    vi.setSystemTime(Date.now() - 300_000)
+    handleInput(CLICK)
+    await flush()
+    expect(getScreen()).toMatchObject({ timedOut: true, progress: { seq: 1 } })
+    relay.getRequest.mockResolvedValue(working(2, '返事が来ました'))
+    handleInput(CLICK)
+    await flush()
+    expect(getScreen()).toMatchObject({ timedOut: false, progress: { seq: 2 } })
+  })
 })

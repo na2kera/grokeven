@@ -200,8 +200,11 @@ export function refresh(): void {
       setScreen({ kind: 'waiting', requestId: pending.requestId, startedAt: pending.startedAt, status: 'accepted', timedOut: false, progress: null })
       schedulePoll(0)
     } else setScreen({ kind: 'idle' })
-  } else if (screen.kind === 'waiting') schedulePoll(0)
-  else if (screen.kind === 'recording') {
+  } else if (screen.kind === 'waiting') {
+    // An interim update is not redrawn by the check when nothing changed, so bring the display back in step here.
+    if (screen.progress) render()
+    schedulePoll(0)
+  } else if (screen.kind === 'recording') {
     // No redraw while audio is streaming. Timers may have been frozen in the background, so enforce the
     // limit by the clock instead of trusting the recorder's timer.
     if (Date.now() - screen.startedAt >= MAX_WALL_MS) requestVoiceStop()
@@ -601,10 +604,13 @@ async function applyRequest(req: RelayRequest, startedAt: number, gen: number): 
     isNew = true
     if (!known && pending?.requestId === req.request_id) void setPending({ ...pending, progressSeq: progress.seq, progressSeenAt: seenAt })
   }
-  const timedOut = waitLimitPassed(startedAt, progress, now)
+  // Once the limit has passed it stays passed until a NEWER update arrives: re-reading the same state, or the
+  // device clock being set back, must not quietly restart automatic checking.
+  const timedOut = isNew ? waitLimitPassed(startedAt, progress, now) : (prev?.timedOut ?? false) || waitLimitPassed(startedAt, progress, now)
   // While an interim update is on screen, redraw only when something changed: the wearer may be reading or
-  // paging it. The plain waiting screen is redrawn on every check so that its seconds counter moves.
-  const unchanged = prev !== null && prev.progress !== null && !isNew && prev.status === req.status && prev.timedOut === timedOut
+  // paging it. (If the last draw failed, the display is behind and must be redrawn anyway.) The plain waiting
+  // screen is redrawn on every check so that its seconds counter moves.
+  const unchanged = lastRenderOk && prev !== null && prev.progress !== null && !isNew && prev.status === req.status && prev.timedOut === timedOut
   if (!unchanged) setScreen({ kind: 'waiting', requestId: req.request_id, startedAt, status: req.status, timedOut, progress })
   if (!timedOut) schedulePoll(pollInterval(now - startedAt))
 }
@@ -634,7 +640,7 @@ async function poll(gen: number): Promise<void> {
       // Transient: keep waiting, but the wait limit still applies (spec 5.3).
       const now = Date.now()
       const timedOut = screen.timedOut || waitLimitPassed(startedAt, screen.progress, now)
-      if (timedOut !== screen.timedOut || !screen.progress) setScreen({ ...screen, timedOut })
+      if (timedOut !== screen.timedOut || !screen.progress || !lastRenderOk) setScreen({ ...screen, timedOut })
       if (!timedOut) schedulePoll(pollInterval(now - startedAt))
       return
     }
