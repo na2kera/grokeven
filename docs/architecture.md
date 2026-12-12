@@ -28,6 +28,7 @@ Even G2（スマートグラス）に向かって話した質問を、既存の 
 私たちのアプリ（`apps/glasses`）は Even Realities アプリの中の WebView で動き、グラスの操作とマイクの音声を同じブリッジで受け取る。
 WebView は録音を Cloudflare の Worker（`apps/relay`）に送り、Worker が Workers AI を呼んで文字にする。
 利用者が確認した質問は、Worker が D1 に保存して Grok Bot のルーチンの Webhook に渡し、Bot は回答ができたら自分から Worker に POST する。
+Bot がほかの Bot に確認するような時間のかかる質問では、Bot は先に途中経過を POST し、返事を受け取ってから最終回答を POST する。
 
 ```mermaid
 flowchart LR
@@ -53,6 +54,7 @@ flowchart LR
   subgraph grok["Grok Bot (Cursor の基盤)"]
     hook["ルーチン「G2テスト」の Webhook<br/>api2.cursor.sh"]
     bot["オギコ<br/>Bot のクラウド上のコンピューター"]
+    other["ほかの Bot<br/>(例: ハッカソンマン)"]
     botSecret["Webhook の URL とキーは Bot 側が発行<br/>result_token は依頼ごとに<br/>Webhook の本文で受け取る"]
   end
 
@@ -66,7 +68,8 @@ flowchart LR
   worker <-->|"D1 バインディング DB<br/>SQL"| d1
   worker -->|"HTTPS POST<br/>Bearer ROUTINE_WEBHOOK_SECRET"| hook
   hook -->|"ルーチンを起動"| bot
-  bot -->|"HTTPS + Bearer result_token<br/>POST /v1/bot-results<br/>POST /v1/bot-progress"| worker
+  bot -->|"HTTPS + Bearer result_token<br/>POST /v1/bot-progress (途中経過)<br/>POST /v1/bot-results (最終回答)"| worker
+  bot <-->|"時間のかかる質問のとき<br/>質問と返事"| other
 
   web -.- phoneSecret
   web -.- voiceNote
@@ -88,7 +91,8 @@ flowchart LR
 - Worker 名は `grokeven` で、本番は `production` 環境としてデプロイしている。本番のオリジンは `https://grokeven-production.na2kera.workers.dev` になる。
 - `app.json` の権限は 2 つある。`network`（`whitelist` には本番 Worker のオリジンだけ）と、グラスのマイクを使う `g2-microphone` である。実機では、マイクの許可を求める表示は出なかった（2026-12-12）。
 - Worker から Bot への呼び出し方は `BOT_ADAPTER` で切り替える。本番は `routine-webhook`。ローカル検証用の `manual` は Webhook を送らず、応答に `manual_dispatch`（`result_url`、`progress_url`、`result_token`）を付けて人が手で渡す。本番では使わない。
-- `POST /v1/bot-progress` は、Bot が回答の前に途中経過を送るための受け口である。Worker 側も Bot 側のルーチンも対応済みで、別の Bot に確認するような時間のかかる質問で使われる（2026-12-12 深夜に本番で確認。17 秒で途中経過、50 秒で最終回答。`docs/routine-instruction.md`）。途中経過は D1 の `request_updates` テーブルに入る。グラスのアプリは、途中経過の中身をまだ表示しない。
+- `POST /v1/bot-progress` は、Bot が回答の前に途中経過を送るための受け口である。Worker 側も Bot 側のルーチンも対応済みで、別の Bot に確認するような時間のかかる質問で使われる（2026-12-12 深夜に本番で確認。17 秒で途中経過、50 秒で最終回答。`docs/routine-instruction.md`）。途中経過は D1 の `request_updates` テーブルに入り、グラスは待機画面にそれを表示する（アプリ 0.1.5。実機でも表示を確認、2026-12-12）。流れは 3-1 にある。
+- ほかの Bot とやり取りするのはオギコだけである。Worker もグラスも、ほかの Bot とは直接つながらない。結果トークンは、ほかの Bot には渡さない取り決めにしている（`docs/routine-instruction.md`）。オギコとほかの Bot のあいだの通信手段は、このリポジトリのコードからは分からない。
 - `api2.cursor.sh` というホスト名と、Bot が POST するときの `User-Agent: grokeven-bot/1.0` は、Worker のコードではなくルーチンの指示（`docs/routine-instruction.md`）と検証報告（`docs/phase0-report.md`）に基づく。
 
 ---
@@ -264,7 +268,7 @@ sequenceDiagram
 | Worker → Bot（200 の応答） | `ok`, `request_id`, `kind`（`final` か `progress`。途中経過では `seq` も付く。同じ内容の再送なら `duplicate` も付く） |
 
 本番（`BOT_ADAPTER` が `routine-webhook`）では、`result_token` そのものは Webhook の本文にしか載らない。WebView への応答にも `GET` の結果にも含まれない。
-`progress` は、Bot が最後に送った途中経過（`seq`、`message`、`partial_answer`、`at`）で、なければ `null` である。グラスのアプリは、この値をまだ読んでいない。
+`progress` は、Bot が最後に送った途中経過（`seq`、`message`、`partial_answer`、`at`）で、なければ `null` である。グラスのアプリは、`seq` が増えたら新しい途中経過として待機画面に表示する（3-1）。
 
 Worker が返すエラーは `{"error": {"code": ..., "message": ...}}` の形である。依頼と回答のエンドポイントが返すものは次のとおり。文字起こしのエラーは 2 章の表にある。
 
@@ -278,6 +282,56 @@ Worker が返すエラーは `{"error": {"code": ..., "message": ...}}` の形�
 | 400 | `invalid_status` / `invalid_field` / `message_too_long` / `partial_answer_too_long` | Bot の POST で、`status` が `final` でも `progress` でもない、項目の型が違う、途中経過が長すぎる |
 | 409 | `request_not_active` | 中断または失敗した依頼に、途中経過が届いた |
 | 409 | `too_many_updates` | 1 件の依頼への途中経過が 50 件を超えた |
+
+### 3-1. 時間のかかる質問: 途中経過をはさむ
+
+オギコがほかの Bot に確認してから答える質問では、回答までに数十秒から数分かかる。
+そのあいだ、オギコは「いま何をしているか」と「いま分かっている範囲の答え」を途中経過として Worker に送る。
+Worker は途中経過を別の表に追記し、依頼を完了させずに `processing` にする。グラスは待機画面にそれを表示し、最終回答が届いたら回答の画面に切り替える。
+すぐ答えられる質問では、この流れは起きない。上の図のとおり、最終回答が 1 回届くだけである。
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant W as WebView<br/>apps/glasses
+  participant R as Worker<br/>apps/relay
+  participant D as D1
+  participant B as オギコ<br/>(ルーチンと本体)
+  participant O as ほかの Bot<br/>(例 ハッカソンマン)
+
+  W->>R: POST /v1/requests (確認済みの質問)
+  R->>D: INSERT (status accepted)
+  R->>B: Webhook<br/>text, request_id, result_url, progress_url, result_token
+  R-->>W: 202 request_id
+  Note over W: waiting 画面「Botに送信しました」<br/>2 秒ごとに GET
+  B->>R: POST /v1/bot-progress<br/>Bearer result_token<br/>message, partial_answer
+  R->>D: request_updates に追記 (seq 1)<br/>status を processing に
+  R-->>B: 200 kind progress, seq 1
+  B->>O: 質問を伝える
+  W->>R: GET /v1/requests/{id}
+  R-->>W: 200 status processing<br/>progress (seq, message, partial_answer)
+  Note over W: 待機画面に途中経過を表示<br/>状況の文と、途中の回答<br/>同じ seq のあいだは書き換えない
+  O-->>B: 返事
+  B->>R: POST /v1/bot-results<br/>Bearer result_token<br/>request_id, answer
+  R->>D: UPDATE (status completed, answer)
+  R-->>B: 200 kind final
+  W->>R: GET /v1/requests/{id}
+  R-->>W: 200 status completed, answer
+  Note over W: answer 画面に切り替える
+```
+
+補足:
+
+- 2026-12-12 に本番で確かめたときは、送信から 17 秒で途中経過、50 秒で最終回答が届いた（Mac からの確認。`docs/phase0-research.md`）。同じ日に、グラスの実機でも途中経過の表示を確認した。
+- 途中経過は何回でも送れる（50 回まで）。Worker は届いた順に `seq` を 1、2、3 と振り、`GET` では最新の 1 件だけを返す。同じ内容の再送は、何も書かずに 200 を返す。
+- 途中経過の `message` は状況の短い文、`partial_answer` は途中の回答である。あとの途中経過で `partial_answer` を省くと、前の値が引き継がれる。最終回答は `requests.answer` に入り、途中経過とは別に持つ。
+- グラスは、状況の文を【】で囲んで先頭に出し、途中の回答があればその下に続ける。8 行を超えるとスワイプでページを送れる。新しい `seq` が届くと、表示を入れ替えて 1 ページ目に戻す。
+- 待機画面は、途中経過が出ているあいだ、内容が変わったときだけ書き換える。読んでいる途中に書き直されないようにするためである。
+- 待ち方は途中経過の有無で変わる。途中経過がないときは、送信から 120 秒で自動の確認をやめる。途中経過が届いたあとは、最新の途中経過を最初に見た時刻から 10 分のあいだ自動で確認を続ける。どちらも、過ぎたあとはタップで 1 回ずつ再確認でき、新しい途中経過が届くと自動の確認に戻る。確認の間隔は、送信から 60 秒までは 2 秒、5 分までは 5 秒、そのあとは 15 秒である。
+- 途中経過を最初に見た時刻は、スマホの保留と一緒に保存する。アプリを開き直しても、同じ途中経過で 10 分を数え直さない。
+- 最終回答を送ったのがルーチンか、依頼を引き継いだオギコ本体かは、Worker からは区別できない。どちらも同じ結果トークンを使う。引き継ぎの取り決めは `docs/routine-instruction.md` にある。
+- 待っているあいだも、処理中の依頼は 1 件までである。次の質問をするには、2 回タップで中断する。中断したあとに届いた最終回答は D1 に保存されるが、グラスには出ない（5-3）。
+- 結果トークンは依頼から 2 時間で切れる。切れたあとに次の質問が来ると、Worker は古い依頼を `failed`（`expired`）にして閉じる。
 
 ---
 
@@ -857,7 +911,7 @@ stateDiagram-v2
 | sending → waiting | Worker の応答 | 202 または 200 で、`status` が未完了（`accepted`、`delivery_unknown` など） |
 | sending → answer | Worker の応答 | `status` が `completed`（送り直しで、完了済みの依頼が返ったとき） |
 | sending → error | Worker の応答、または通信の失敗 | 401、409、通信できない（10 秒のタイムアウトを含む）、そのほかの HTTP エラー、`status` が `failed` |
-| waiting → waiting | ポーリングの結果、または click | `status` が未完了のまま。通信の一時的な失敗でも waiting に留まる。120 秒を過ぎたあとの click は 1 回だけ再確認する |
+| waiting → waiting | ポーリングの結果、click、up、down | `status` が未完了のまま。通信の一時的な失敗でも waiting に留まる。Bot の途中経過（`progress`）が届いたら、待機画面にそれを表示する。up と down は、途中経過が 2 ページ以上あるときのページ送り。自動の確認が止まったあとの click は 1 回だけ再確認する（3-1） |
 | waiting → answer | ポーリングの結果 | `status` が `completed` |
 | waiting → error | ポーリングの結果、または double | `status` が `failed`、401、404、そのほかの HTTP エラー。double を受けたが中断を送れなかったときも error になる |
 | waiting → idle | double | `POST /v1/requests/{id}/abandon` が成功。保留を消す |
@@ -879,21 +933,22 @@ stateDiagram-v2
 | transcribing | Bot Relay 文字起こし中 | 文字にしています… | 2回タップ: やめる |
 | confirm | Bot Relay 確認 | 認識した文（6 行まで。入りきらない分は「…」で省くが、送るのは全文）と、選択肢「送信」「録り直し」 | スワイプ: 選択 タップ: 決定 2回: やめる |
 | sending | Bot Relay 送信中 | 送信しています… | なし |
-| waiting | Bot Relay 送信済み（`processing` のときは「処理中」、`delivery_unknown` のときは「送信結果不明」、120 秒を過ぎると「時間超過」） | Botに送信しました（`processing` のときは「Botが処理中です」）、回答を待っています… と経過秒数 | 2回タップ: 中断（時間超過のあとは、タップ: 再確認 2回: 中断） |
+| waiting（途中経過なし） | Bot Relay 送信済み（`delivery_unknown` のときは「送信結果不明」、120 秒を過ぎると「時間超過」） | Botに送信しました、回答を待っています… と経過秒数 | 2回タップ: 中断（時間超過のあとは、タップ: 再確認 2回: 中断） |
+| waiting（途中経過あり） | 途中経過 とページ番号（例: 途中経過 1/2。10 分を過ぎると「時間超過」が付く） | 【状況の文】、空行、途中の回答（8 行ごとのページ） | スワイプ: ページ 2回タップ: 中断（1 ページだけのときは 2回タップ: 中断。時間超過のあとは、タップ: 再確認 2回: 中断） |
 | answer | 回答 とページ番号（例: 回答 1/3） | 回答（8 行ごとのページ） | スワイプ:ページ 長押し/タップ:新規 2回:終了 |
 | error | Bot Relay エラー | エラーの内容 | タップ: 再試行 2回: 戻る（再試行できないときは、2回タップ: 戻る） |
 
 読み方の補足:
 
-- sending 中は入力をすべて無視する。waiting 中の click は、120 秒を過ぎたあとだけ「再確認」として効く。
+- sending 中は入力をすべて無視する。waiting 中の click は、自動の確認が止まったあとだけ「再確認」として効く。
 - hold が効くのは idle、recording、confirm、answer の 4 つ。release が効くのは recording だけである。
 - 文字起こしの失敗では error 画面にならない。error 画面になるのは、`POST /v1/requests` を送ったあとの失敗だけである。
 - recording 中は画面を書き換えない。そのため「録音中」の画面には経過秒数を出していない。
 - unconfigured への遷移は図に描いていないが、どの画面からでも起きる。設定を保存したとき、またはアプリが前面に戻ったときに、設定が欠けていれば unconfigured になる。進行中の音声入力は捨てる。
 - アプリが前面に戻ったとき、recording 中なら時計を見て、31 秒を過ぎていれば録音を止めて文字起こしへ進む。背面ではタイマーが止まることがあるためである。
 - error 画面には「再試行できるもの」と「できないもの」がある。`status` が `failed` の場合と 404 の場合は再試行できず、double で戻るだけになる。
-- 120 秒を過ぎた waiting は、ヘッダーが「時間超過」になり、自動のポーリングが止まる。画面の種類は waiting のままである。
-- Worker の応答に入る `progress`（Bot の途中経過）は、グラスのアプリではまだ読んでいない。waiting 画面に出るのは、`status` が `processing` に変わったことだけである。
+- 途中経過のない waiting は 120 秒、途中経過のある waiting は最新の途中経過から 10 分を過ぎると、ヘッダーに「時間超過」が出て、自動のポーリングが止まる。画面の種類は waiting のままである。一度止まると、新しい途中経過が届くまで自動では再開しない。
+- Worker の応答に入る `progress`（Bot の途中経過）は、waiting 画面に表示する。新しいかどうかは `seq` で判定する（3-1）。図 B では、waiting から waiting への線に含まれる。
 - マイクを閉じられなかったときは、どの画面でもヘッダーの末尾に「⚠マイク未停止」が付く（4-3）。
 
 入力方法が `fixed`（固定文）のときの違い:
