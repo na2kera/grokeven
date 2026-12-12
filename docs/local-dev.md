@@ -63,7 +63,9 @@ node scripts/send-to-routine.mjs "今日の東京の天気は？" test-001
 2. https://hub.evenrealities.com/login にログインし、「Upload package +」で `.ehpk` を上げてプロジェクトを作る（App name 20 文字以内、tagline 50 文字以内、アイコンは任意）。スマホの Even Realities アプリを再起動し、Even Hub タブの「Me → Apps → Private builds」から Install する（Private build はグラス側メニューには出ないのでスマホから起動する）。または開発中は `npm run glasses -- dev` を起動し、`npx evenhub qr` で表示される QR をスマホの Even アプリで読み取ってサイドロードする
 3. スマホ側画面で中継 URL（既定値のまま）と端末トークン（`apps/relay/.dev.vars.production` の `DEVICE_TOKEN`）を保存し、「接続テスト」で `origin=...` を確認する
    - 実機の Origin は `http://127.0.0.1:<ポート>`（2026-12-11 に iPhone で確認。ポートは Even アプリ側の採番で固定の保証なし）。認証がベアラートークンのみで CORS を絞っても防御がほぼ増えず、ポート固定の絞り込みは実機を壊すリスクだけが残るため、本番の `ALLOWED_ORIGINS` は `*` のまま維持する（Codex 確認済み）
-4. グラス側: タップで固定文を送信 → 待機 → 回答。スワイプでページ、タップで新しい質問、2 回タップで終了・中断
+4. グラス側（音声入力、既定）: タップで録音開始 → 話す → タップで完了 → 文字起こし → 確認画面（スワイプで「送信／録り直し」、タップで決定、2 回タップでやめる）→ 待機 → 回答。回答画面はスワイプでページ、タップで新しい質問、2 回タップで終了
+   - スマホ側画面の「グラスのタップで行うこと」を「下の固定文を送る」にすると、タップで固定文を送る動作に戻る
+   - スマホ側画面の「グラスの状態」に、直近の音声入力の統計と操作の履歴が出る
 
 注意: `app.json` の `name`（現在 "Bot Relay"）は未決定。Even Hub の審査規則で "Even" を含めてはならない（docs/phase0-research.md 参照）。
 
@@ -71,6 +73,6 @@ node scripts/send-to-routine.mjs "今日の東京の天気は？" test-001
 
 - 中継だけを試す: 16 kHz・16 bit・モノラルの PCM を用意して `apps/relay/scripts/transcribe-test.sh <file.pcm> [vad:0|1]`（本番に送る。Workers AI の利用量を消費する）
   - 合成音声の作り方: `say -v Kyoko -o q.aiff "今日の天気を教えて"` → `ffmpeg -i q.aiff -f s16le -acodec pcm_s16le -ar 16000 -ac 1 q.pcm`
-- シミュレーターで試す: 開発サーバーを空いているポートで起動し（5173 は他のプロジェクトと衝突しやすい）、URL の末尾に `&mic=6` を付けると 6 秒録音して結果をコンソールに出す（開発ビルドのみ）。音声は Mac のマイクから入る
+- シミュレーターで試す: 開発サーバーを空いているポートで起動し（5173 は他のプロジェクトと衝突しやすい）、URL の末尾に `&mic=6` を付けると 6 秒録音して結果をコンソールに出す（開発ビルドのみ）。音声は Mac のマイクから入る。`&confirm=<URL エンコードした文>` を付けると、その文で確認画面を開く（開発ビルドのみ）。グラスの操作は `curl -X POST http://127.0.0.1:9898/api/input -H "content-type: application/json" -d "{\"action\":\"click\"}"` で送れる（action は up, down, click, double_click など）
 - 実機で試す: スマホ側画面の「マイク検証」で録音開始 → 話す → 停止。受信統計と文字起こし結果が表示される
 - テストは偽の AI を差し込むので、モデルは呼ばれない（`remoteBindings: false`）
