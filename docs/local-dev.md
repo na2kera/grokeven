@@ -54,6 +54,7 @@ node scripts/send-to-routine.mjs "今日の東京の天気は？" test-001
 | GET /v1/requests/{id} | Bearer DEVICE_TOKEN | 状態・回答取得 |
 | POST /v1/requests/{id}/abandon | Bearer DEVICE_TOKEN | 依頼の中断。枠を空ける |
 | POST /v1/transcriptions?vad=0\|1 | Bearer DEVICE_TOKEN | 文字起こし。本文は生の PCM（16 kHz・16 bit LE・モノラル、0.3〜32 秒）。`{text, audio_seconds, elapsed_ms, model, vad}` を返す。保存なし |
+| POST /v1/transcriptions/compare?only=id,id | Bearer DEVICE_TOKEN | 実験用。同じ PCM を 5 つの設定（turbo-vad, turbo, turbo-hint, whisper, nova-3）に順番に通し、`{audio_seconds, hint, pricing, rows:[{id,label,model,text,elapsed_ms,usd,error}]}` を返す。保存なし |
 | GET /v1/whoami | Bearer DEVICE_TOKEN | 診断。WebView の Origin と User-Agent を返す |
 | POST /v1/bot-results | Bearer 依頼ごとの result_token | Bot からの回答投稿 `{request_id, answer}`。同一回答の再送は 200、異なる回答は 409 |
 
@@ -63,7 +64,7 @@ node scripts/send-to-routine.mjs "今日の東京の天気は？" test-001
 2. https://hub.evenrealities.com/login にログインし、「Upload package +」で `.ehpk` を上げてプロジェクトを作る（App name 20 文字以内、tagline 50 文字以内、アイコンは任意）。スマホの Even Realities アプリを再起動し、Even Hub タブの「Me → Apps → Private builds」から Install する（Private build はグラス側メニューには出ないのでスマホから起動する）。または開発中は `npm run glasses -- dev` を起動し、`npx evenhub qr` で表示される QR をスマホの Even アプリで読み取ってサイドロードする
 3. スマホ側画面で中継 URL（既定値のまま）と端末トークン（`apps/relay/.dev.vars.production` の `DEVICE_TOKEN`）を保存し、「接続テスト」で `origin=...` を確認する
    - 実機の Origin は `http://127.0.0.1:<ポート>`（2026-12-11 に iPhone で確認。ポートは Even アプリ側の採番で固定の保証なし）。認証がベアラートークンのみで CORS を絞っても防御がほぼ増えず、ポート固定の絞り込みは実機を壊すリスクだけが残るため、本番の `ALLOWED_ORIGINS` は `*` のまま維持する（Codex 確認済み）
-4. グラス側（音声入力、既定）: タップで録音開始 → 話す → タップで完了 → 文字起こし → 確認画面（スワイプで「送信／録り直し」、タップで決定、2 回タップでやめる）→ 待機 → 回答。回答画面はスワイプでページ、タップで新しい質問、2 回タップで終了
+4. グラス側（音声入力、既定）: 長押ししている間だけ録音（離すと完了）、またはタップで録音開始 → 話す → タップで完了 → 文字起こし → 確認画面（スワイプで「送信／録り直し」、タップで決定、2 回タップでやめる）→ 待機 → 回答。回答画面はスワイプでページ、タップで新しい質問、2 回タップで終了
    - スマホ側画面の「グラスのタップで行うこと」を「下の固定文を送る」にすると、タップで固定文を送る動作に戻る
    - スマホ側画面の「グラスの状態」に、直近の音声入力の統計と操作の履歴が出る
 
@@ -76,3 +77,5 @@ node scripts/send-to-routine.mjs "今日の東京の天気は？" test-001
 - シミュレーターで試す: 開発サーバーを空いているポートで起動し（5173 は他のプロジェクトと衝突しやすい）、URL の末尾に `&mic=6` を付けると 6 秒録音して結果をコンソールに出す（開発ビルドのみ）。音声は Mac のマイクから入る。`&confirm=<URL エンコードした文>` を付けると、その文で確認画面を開く（開発ビルドのみ）。グラスの操作は `curl -X POST http://127.0.0.1:9898/api/input -H "content-type: application/json" -d "{\"action\":\"click\"}"` で送れる（action は up, down, click, double_click など）
 - 実機で試す: スマホ側画面の「マイク検証」で録音開始 → 話す → 停止。受信統計と文字起こし結果が表示される
 - テストは偽の AI を差し込むので、モデルは呼ばれない（`remoteBindings: false`）
+- 比較を試す: スマホ側画面の「マイク検証」で「5 つの設定で比較する」にチェックを入れ、読む文を選んで録音する。結果は下の欄に 1 行 1 件の JSON でたまる。シミュレーターでは URL に `&mic=5&compare=2`（2 は文の番号、0 は正解文なし）を付ける
+- 長押しをシミュレーターで試す: `/api/input` に `{"action":"long_press"}` と `{"action":"long_press_release"}` を送る
